@@ -1,13 +1,19 @@
 # blink — Predict, Then Inspect
 
-**Team 43 · Columbia COMS 6998 High-Performance Machine Learning · Fall 2026**  
-Bo Kizildag (bk2838) · Alex Sun (as7515)
+**Columbia University · COMS 6998 High-Performance Machine Learning · Fall 2026**  
+**Team 43:** Bo Kizildag (bk2838) and Alex Sun (as7515)
 
-**Question:** Can a lightweight causal scene predictor decide when expensive GPU object detection is worth running, while preserving detection accuracy and timely discovery of new objects?
+## What we're building
 
-The project studies **quality-constrained GPU inference scheduling** on VisDrone2019-VID. It is not a new pretrained detector, robot controller, or general-purpose learned world model. The research deliverable is a reproducible CPU/GPU performance and perception-quality comparison against strong scheduling baselines.
+We are testing whether a lightweight scene predictor can reduce expensive GPU object-detection calls on aerial video without losing important objects or detecting them too late.
 
-## Start here — one-command local correctness check
+Each video frame follows one of two paths: **run the neural detector**, or **propagate existing object tracks**. The decision uses prediction uncertainty, visual change, and time since the last detector refresh. We compare this against full detection and simpler scheduling baselines.
+
+This is a **systems experiment**: the main question is whether compute saved exceeds the cost of tracking and scheduling. We measure actual GPU time, CPU overhead, detection quality, new-object discovery delay, and end-to-end latency. Our main dataset is **VisDrone2019-VID**.
+
+## 1. Get a working run in five minutes
+
+This first check works without an NVIDIA GPU. It installs the small CPU test environment and runs the pipeline on generated video frames.
 
 ```bash
 git clone https://github.com/GodPlaysDice/blink.git
@@ -15,78 +21,102 @@ cd blink
 bash scripts/quickstart.sh
 ```
 
-This creates a local CPU environment if needed and runs five scheduling policies on deterministic generated frames. **These are correctness tests, NOT CUDA performance or VisDrone benchmark results.** Results appear under `runs/synthetic/`.
+**Success looks like:** the script exits without errors and writes `runs/synthetic/summary.json`. It exercises **five scheduling policies**, produces per-frame traces, and checks that the pipeline runs end to end. You can inspect the results at `runs/synthetic/<policy>/`.
 
-## Start real GPU research
-
-Requirements: Linux host, NVIDIA GPU, CUDA-capable driver, enough free space for video archives (validation download 1.49 GB compressed, more after extraction). Python 3.10–3.13; internet to obtain Python wheels, pretrained weights, and the official VisDrone archive.
+To generate annotated videos from the test sequence:
 
 ```bash
-bash scripts/setup.sh gpu                     # install PyTorch + tooling; verify GPU, run tests
-.venv/bin/blink download --split val          # source: official VisDrone Google Drive
-bash scripts/real_gpu_first_run.sh            # 30-frame COCO-restricted smoke experiment
+.venv/bin/blink synthetic --out runs/synthetic_visual --video
 ```
 
-The first run downloads TorchVision's default COCO-pretrained weights on demand. The detector initially supports **only 5 overlapping VisDrone classes** (bicycle, car, truck, bus, motor), not the benchmark's full 10. The results are a **restricted-class research pilot**, not official VisDrone AP. A verified 10-class TorchVision-compatible checkpoint must be selected before full-benchmark claims (see [`docs/model_validity.md`](docs/model_validity.md)).
+**Important:** synthetic runs are functional checks, **not** VisDrone results or evidence of GPU performance.
 
-Useful follow-on commands:
+## 2. Run the first real-data GPU experiment
+
+**Required:** Linux, an NVIDIA GPU with a compatible driver, Python 3.10–3.13, an internet connection, and enough free disk space. VisDrone validation alone is about **1.49 GB compressed**; extraction, checkpoints, and logs take additional space.
 
 ```bash
-.venv/bin/blink doctor
+bash scripts/setup.sh gpu
+.venv/bin/blink download --split val
 .venv/bin/blink inspect --data data/visdrone/val --preview-count 20
-.venv/bin/blink run --data data/visdrone/val --device cuda --policy predictive --limit-sequences 1 --limit-frames 60
-.venv/bin/blink sweep --data data/visdrone/val --device cuda --limit-sequences 1 --limit-frames 80 --out runs/sweep
-.venv/bin/blink run --data data/visdrone/val --device cuda --policy predictive --paced --fps 15 --video
-.venv/bin/blink profile --data data/visdrone/val --device cuda --out runs/torch_trace.json
+bash scripts/real_gpu_first_run.sh
 ```
 
-`--limit-sequences 0 --limit-frames 0` processes all selected sequences and frames; this can take considerable GPU time. `sweep` executes a range of policies but **does not guarantee compute-budget matching**; analyze and pair configurations by *measured GPU ms per frame* rather than just call fraction.
+These commands install the research environment, verify CUDA and run the tests, download the official VID validation split, draw ground-truth boxes on 20 frames, then run a 30-frame full-detector GPU pilot.
 
-## What is actually implemented
+**Check these outputs:**
 
-| Component | What it does | Evidence / caveat |
-|---|---|---|
-| VisDrone VID loader | 10-column labels, 1-based frames, GT target IDs, ignored categories | CPU tests; real archive still to be validated |
-| Detector adapters | TorchVision COCO subset, optional 10-class custom state dict; toy pixel detector for tests | Real checkpoint accuracy untested |
-| Temporal predictor | LK optical flow on tracked ROIs with motion fallback / track expiry | Simple heuristic, may drift under egomotion |
-| Scheduling | Full, periodic, frame difference, uncertainty-only, combined predictive | Causal, first-frame and maximum refresh rules |
-| Camera motion | RANSAC affine compensation for cheap novelty | Optional ablation; not guaranteed to help |
-| Evaluation | Pilot GT-matched precision, recall/F1; identity-based new-object discovery delay; misses | **Not** official mAP; official MATLAB toolkit required |
-| Systems measurement | Stage CPU timing, completed CUDA detector forward, CPU+GPU overhead, offline/paced latency | GPU/VisDrone profiling still to run |
-| Experiment artifacts | Per-frame traces, predicted boxes, VID TXT exports, manifests and summary JSON | Reproduce actual numbers on target hardware |
-| CI | CPU correctness + synthetic integration for every push/PR | No cloud GPU CI; CUDA tested on research GPU |
+- `runs/inspection/` — annotated dataset frames and validation report
+- `runs/first_gpu/full/metrics.json` — pilot accuracy, invocation count and runtime summary
+- `runs/first_gpu/full/timings.csv` — per-frame CPU/GPU stage timings
+- `runs/first_gpu/full/manifest.json` — hardware, software, checkpoint and Git revision
 
-## Six methods in the research specification
+The download can encounter Google Drive quota restrictions. If so, use the official links and extraction instructions in [docs/data.md](docs/data.md). If CUDA setup fails, use the [official PyTorch installation selector](https://pytorch.org/get-started/locally/) and rerun the setup checks.
 
-- **B0** full detector every frame.
-- **B1** periodic detector every `K` frames + same tracker.
-- **B2** cheap frame-difference trigger + same tracker + max refresh.
-- **B3** uncertainty-only trigger + same tracker + max refresh.
-- **P1** uncertainty + novelty + max refresh; camera compensation ablation.
-- **P2** P1 + **one profiling-justified** systems optimization, only after actual GPU measurement; not presumed implemented.
+**Do not confuse this first GPU pilot with the final benchmark.** It uses a COCO-pretrained TorchVision model and evaluates only five overlapping VisDrone categories: bicycle, car, truck, bus, and motor. The project's ten-class VisDrone model and official benchmark evaluation still need validation; see [docs/model_validity.md](docs/model_validity.md).
 
-Code supports B0–P1 now. P2 depends on evidence from the target GPU. For scientific comparisons, tune thresholds on sequence-disjoint development clips and freeze decisions before evaluating held-out sequences. Track new-object misses, not only delay among detected objects.
+## 3. Run comparisons and generate visuals
 
-## Key results/files per run
+After the GPU pilot succeeds:
 
-```
-runs/<name>/
-  metrics.json                 # measured per-run aggregate and environment
-  timings.csv                  # every input frame, stage timing and trigger reason
-  frames.jsonl                 # actual boxes, labels, confidence and freshness
-  manifest.json                # hardware, checkpoint identity, versions, commit
-  predictions_visdrone/*.txt   # official VID line layout (not official AP validation)
+```bash
+# Predictive policy, one sequence / 60 frames
+.venv/bin/blink run --data data/visdrone/val --device cuda \
+  --policy predictive --limit-sequences 1 --limit-frames 60
+
+# Sweep full, fixed, frame-difference, uncertainty and predictive variants
+.venv/bin/blink sweep --data data/visdrone/val --device cuda \
+  --limit-sequences 1 --limit-frames 80 --out runs/sweep
+
+# Save an annotated output video during timestamp-paced replay
+.venv/bin/blink run --data data/visdrone/val --device cuda \
+  --policy predictive --paced --fps 15 --video
 ```
 
-Keep raw data, full trace files, checkpoint binaries, secrets, and video outputs **out of Git**. Put paper links and human-readable results in the team's shared Drive; link Git commit + run manifest to every published figure.
+The `--video` flag writes an annotated MP4 into that run's output directory. Fresh detector boxes and propagated boxes use different colors; the overlay also shows the trigger decision.
 
-## Where to read next
+A sweep **does not automatically make a matched-compute comparison**. Compare configurations at similar **measured GPU milliseconds per input frame** and use sequence-disjoint development and evaluation data. The exact research protocol is in [docs/experiments.md](docs/experiments.md).
 
-- [`docs/experiments.md`](docs/experiments.md) — the scientific protocol, baselines, exact evaluation boundaries.
-- [`docs/data.md`](docs/data.md) — official archive URLs, splits and annotation format.
-- [`docs/model_validity.md`](docs/model_validity.md) — COCO/VisDrone mapping and checkpoint verification.
-- [`docs/performance.md`](docs/performance.md) — CUDA timing, latency and profiling hygiene.
-- [`docs/resources.md`](docs/resources.md) — research papers, professor links and optional simulators.
-- [`docs/reproduction.md`](docs/reproduction.md) — reproducibility and recordkeeping.
+## 4. What is implemented today
 
-**Status as of repo foundation:** CPU synthetic pipeline implemented and tested. No VisDrone GPU speedups, benchmark mAP, or simulator integration are claimed.
+| Area | Available now |
+| --- | --- |
+| Data | VisDrone VID frame/annotation parsing, validation and ground-truth overlays |
+| Detector | TorchVision pretrained models, a restricted COCO-to-VisDrone map, optional custom checkpoint loading |
+| Prediction | Optical-flow object propagation, track aging and motion fallback |
+| Scheduling | **B0:** full; **B1:** fixed interval; **B2:** frame difference; **B3:** uncertainty; **P1:** combined predictive trigger |
+| Camera motion | Optional affine-motion compensation for novelty measurement |
+| Evaluation | Pilot IoU-based precision/recall/F1, object identity discovery delay, never-detected events |
+| Profiling | Stage-level CPU timing, CUDA detector timing, GPU memory and trace capture |
+| Outputs | Prediction files, per-frame traces, metrics, manifests and optional annotated videos |
+| Quality checks | Unit/integration tests and GitHub Actions CPU synthetic CI |
+
+**Not yet complete:** real-GPU/VisDrone validation; a vetted ten-class detector checkpoint; official VisDrone AP/mAP scoring; compute-matched final results; and **P2**, the profiling-justified optimization. No robotics simulator is integrated. These are research tasks, not completed findings.
+
+## 5. Where things live
+
+```text
+src/blink/data.py         # Video and annotation loading
+src/blink/detectors.py    # Neural and test detector adapters
+src/blink/tracking.py     # Object tracking / prediction
+src/blink/policies.py     # Dispatch decisions
+src/blink/runner.py       # Frame processing and timing
+src/blink/evaluation.py   # Pilot metrics and event delay
+src/blink/cli.py          # All blink commands
+configs/                 # Experiment configuration
+tests/                   # Correctness and integration tests
+scripts/                 # Setup and first-run commands
+docs/                    # Research protocol, model validity, performance
+data/                    # Local datasets (not committed)
+runs/                    # Experiment results (not committed)
+```
+
+Each run writes `metrics.json`, `timings.csv`, `frames.jsonl`, `manifest.json` and VisDrone-format prediction text files. Videos appear if requested. The standard scoring toolkit is still required before making **official** benchmark claims.
+
+## 6. What to work on next
+
+Start with [Issue #1 — NVIDIA environment](https://github.com/GodPlaysDice/blink/issues/1), then [Issue #2 — VisDrone data validation](https://github.com/GodPlaysDice/blink/issues/2). The remaining tasks are in [GitHub Issues](https://github.com/GodPlaysDice/blink/issues). Our shared Drive holds the master research roadmap and literature.
+
+Further references: [data](docs/data.md) · [experimental protocol](docs/experiments.md) · [detector validity](docs/model_validity.md) · [performance measurement](docs/performance.md) · [reproduction](docs/reproduction.md) · [papers and simulators](docs/resources.md).
+
+**Working rule:** measure first, keep test sequences separate from tuning sequences, preserve missed-object events, and do not equate fewer detector calls with an end-to-end speedup. Commit code and small configs; keep raw datasets, weights, long profiler traces and large videos outside Git.
