@@ -1,0 +1,45 @@
+# Research contract (based on submitted proposal and HPML systems specification)
+
+## Hypotheses
+
+- **H1 GPU work:** predictive dispatch reduces *measured* detector GPU milliseconds per input frame compared with full detection.
+- **H2 Quality at matched cost:** predictive scheduling retains detection quality and new-object event freshness at least as well as fixed schedules under comparable **measured GPU cost**, not just same number of refreshes.
+- **H3 End-to-end cost:** profiling-guided implementation optimization improves wall-clock performance after accounting for CPU predictor/gate overhead.
+- **H4 Egomotion (exploratory):** cheap global camera motion compensation suppresses false triggers without causing extra missed new objects.
+
+## Required methods
+
+`full` (B0), `fixed` (B1, K=2/4/8/16), `frame_diff` (B2), `uncertainty` (B3), `predictive` (P1). A measured optimization to P1 forms P2, only after identifying real overhead/bottleneck. Do not claim P2 as implemented simply by running AMP without a controlled cross-precision comparison.
+
+## Sequence and threshold discipline
+
+1. Establish class mapping and detector quality on a development sequence subset.
+2. Partition by *video sequence*, not random frames. Keep held-out videos untouched during architecture/threshold selection. If val is used for exploratory smoke tests, reserve an independent split (e.g. labeled test-dev) for final evaluations.
+3. Sweep thresholds/intervals on dev clips to approach target detector budgets 25%, 50%, 75%; match **measured GPU ms/frame** for any claim about compute efficiency. The bundled `sweep` is an initial grid only; it does not enforce exact budget matching.
+4. Run the frozen policy on held-out sequences; report weighted/unweighted summaries and sequence-cluster uncertainty intervals.
+5. Preserve every object missed entirely. Report event detection within 0,1,3,5 frames and mean/percentile delay *conditional on discovery* separately.
+6. Stratify sequences by quiet, dense, fast pan, newly entering objects, occlusion. Show failure cases, not just successes.
+
+## Metrics and validity
+
+`metrics.json` exports pilot class-restricted IoU precision/recall/F1 plus event discovery. Official 10-class AP/mAP requires a true ten-class compatible checkpoint and the official MATLAB VID evaluator. Ignored objects are only approximated in our pilot metrics; do not claim scoring equivalence without independently validating against official output.
+
+Report detector-call fraction, GPU model-forward ms/frame, CPU tracker+gate ms/frame, end-to-end processing latency mean/p95, offline FPS, paced replay missed deadlines and object-event metrics. Raw frame traces and configs are the primary evidence.
+
+## Known limitations to resolve
+
+- COCO-trained pretrained weights mismatch VisDrone categories and aerial appearance.
+- Sparse LK tracking assumes local appearance, can drift during drone camera motion/occlusion.
+- New objects cannot be invented by an old track; require novelty/current-frame evidence or refresh.
+- RANSAC camera-motion compensation can be fooled by dominant moving foreground.
+- Complete CUDA system time, H2D, profiler attribution and memory need actual target-GPU verification.
+- Reported class-restricted pilot F1 is not official VisDrone mAP.
+
+## Results required for report
+
+1. Actual GPU cost vs GT quality frontier for B0/B1/B2/B3/P1/P2.
+2. Cost vs event discovery within deadline and missed-object counts.
+3. End-to-end p50/p95 latency, FPS and paced-replay deadline miss rate.
+4. Before/after stage-level profiler evidence for one targeted optimization.
+5. Ablations for uncertainty/novelty/refresh age/camera compensation.
+6. Evidence-linked demo showing detected vs propagated boxes and trigger timeline.

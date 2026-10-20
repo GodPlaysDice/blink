@@ -1,0 +1,160 @@
+"""Detector adapters with explicit CPU wall and completed CUDA timing."""
+from __future__ import annotations
+from dataclasses import dataclass
+from pathlib import Path
+from time import perf_counter
+import cv2
+import numpy as np
+from .data import COCO_TO_VISDRONE, COCO_PILOT_CLASSES, VISDRONE_CLASSES, sha256
+from .types import Box, Detection
+
+
+@dataclass
+class DetectorTiming:
+    preprocess_ms: float = 0.0
+    h2d_ms: float = 0.0
+    detector_cuda_ms: float = 0.0
+    detector_wall_ms: float = 0.0
+    post_ms: float = 0.0
+
+
+class ToyDetector:
+    """Computer vision from frame pixels, NEVER annotations. Not a neural benchmark."""
+    name = 'toy-colors'
+    supported_classes = (4, 9)
+    device = 'cpu'
+    weights_description = 'synthetic green/cyan segmentation (no learned weights)'
+    checkpoint_hash = 'none'
+
+    def warmup(self, frame: np.ndarray, repetitions: int = 1) -> None:
+        for _ in range(repetitions):
+            self.detect(frame)
+
+    def detect(self, frame: np.ndarray) -> tuple[list[Detection], DetectorTiming]:
+        st = perf_counter()
+        candidates = []
+        for label, lower, upper in [
+            (4, (0, 180, 0), (80, 255, 80)),
+            (9, (180, 180, 0), (255, 255, 80)),
+        ]:
+            mask = cv2.inRange(frame, np.array(lower, np.uint8), np.array(upper, np.uint8))
+            n, components, stats, _ = cv2.connectedComponentsWithStats(mask)
+            for i in range(1, n):
+                x, y, w, h, area = [int(v) for v in stats[i]]
+                if area >= 16 and w > 1 and h > 1:
+                    candidates.append(Detection(Box(x, y, x + w, y + h), label, 1.0))
+        elapsed = (perf_counter() - st) * 1000
+        return candidates, DetectorTiming(detector_wall_ms=elapsed)
+
+
+class TorchvisionDetector:
+    """TorchVision COCO pilot or explicit VisDrone 10-class matching checkpoint.
+
+    Default weights are COCO. We map only five unambiguous overlapping
+    categories; output quality must NEVER be described as official 10-class AP.
+    """
+    def __init__(self, device: str = 'auto', architecture: str = 'mobile320',
+                 checkpoint: str | None = None, score_threshold: float = 0.40,
+                 precision: str = 'fp32'):
+        import torch
+        import torchvision
+        self.torch = torch
+        self.device = ('cuda' if torch.cuda.is_available() else 'cpu') if device == 'auto' else device
+        if self.device == 'cuda' and not torch.cuda.is_available():
+            raise RuntimeError('CUDA requested but PyTorch cannot access an NVIDIA GPU; '
+                               'check driver / compatible wheels: https://pytorch.org/get-started/locally/')
+        if precision not in {'fp32', 'amp'}:
+            raise ValueError('precision must be fp32 or amp')
+        if precision == 'amp' and self.device != 'cuda':
+            raise ValueError('AMP mode requires CUDA in this controlled experiment')
+        self.precision = precision
+        self.architecture = architecture
+        self.threshold = score_threshold
+        self.name = f'torchvision-{architecture}'
+        self.checkpoint_hash = 'torchvision-coco-pretrained'
+        if architecture == 'mobile320':
+            from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_320_fpn as builder
+            from torchvision.models.detection import FasterRCNN_MobileNet_V3_Large_320_FPN_Weights as W
+        elif architecture == 'resnet50fpnv2':
+            from torchvision.models.detection import fasterrcnn_resnet50_fpn_v2 as builder
+            from torchvision.models.detection import FasterRCNN_ResNet50_FPN_V2_Weights as W
+        else:
+            raise ValueError('architecture must be mobile320 or resnet50fpnv2')
+        if checkpoint is None:
+            self.model = builder(weights=W.DEFAULT, progress=True)
+            self.weights_description = f'{W.DEFAULT.name}: COCO; 5-class restricted pilot'
+            self.supported_classes = COCO_PILOT_CLASSES
+            self.label_map = dict(COCO_TO_VISDRONE)
+        else:
+            ckpt_path = Path(checkpoint)
+            if not ckpt_path.exists():
+                raise FileNotFoundError(ckpt_path)
+            self.model = builder(weights=None, weights_backbone=None, num_classes=11)
+            try:
+                state = torch.load(ckpt_path, map_location='cpu', weights_only=True)
+            except Exception as exc:
+                raise RuntimeError('Expected a trusted TorchVision-compatible state_dict. '
+                                   'Do not use an unreviewed pickle checkpoint.') from exc
+            if isinstance(state, dict) and 'state_dict' in state:
+                state = state['state_dict']
+            if isinstance(state, dict) and 'model' in state and isinstance(state['model'], dict):
+                state = state['model']
+            self.model.load_state_dict(state, strict=True)
+            self.weights_description = 'user-supplied VisDrone 10-class checkpoint; provenance unverified'
+            self.supported_classes = tuple(VISDRONE_CLASSES)
+            self.label_map = {v: v for v in VISDRONE_CLASSES}
+            self.checkpoint_hash = sha256(ckpt_path)
+        self.model.to(self.device).eval()
+        self.peak_memory_bytes = 0
+
+    def warmup(self, frame: np.ndarray, repetitions: int = 2) -> None:
+        for _ in range(repetitions):
+            self.detect(frame)
+        if self.device == 'cuda':
+            self.torch.cuda.reset_peak_memory_stats()
+
+    def detect(self, frame: np.ndarray) -> tuple[list[Detection], DetectorTiming]:
+        torch = self.torch
+        st = perf_counter()
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        tensor = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
+        prep = (perf_counter() - st) * 1000
+        st = perf_counter()
+        tensor = tensor.to(self.device, non_blocking=False)
+        if self.device == 'cuda':
+            torch.cuda.synchronize()  # complete H2D before timing inference
+        h2d = (perf_counter() - st) * 1000
+        st = perf_counter()
+        with torch.inference_mode():
+            if self.device == 'cuda':
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                start.record()
+            with torch.autocast(device_type='cuda', enabled=self.precision == 'amp'):
+                output = self.model([tensor])[0]
+            if self.device == 'cuda':
+                end.record()
+                torch.cuda.synchronize()
+                cuda_ms = float(start.elapsed_time(end))
+            else:
+                cuda_ms = 0.0
+        wall = (perf_counter() - st) * 1000
+        st = perf_counter()
+        boxes = output['boxes'].detach().cpu().numpy()
+        labels = output['labels'].detach().cpu().numpy()
+        scores = output['scores'].detach().cpu().numpy()
+        detections = []
+        for box, label, score in zip(boxes, labels, scores):
+            c = self.label_map.get(int(label))
+            if c is None or float(score) < self.threshold:
+                continue
+            try:
+                b = Box(*[float(v) for v in box])
+            except ValueError:
+                continue
+            if (b := b.clipped(frame.shape[1], frame.shape[0])) is not None:
+                detections.append(Detection(b, c, float(score)))
+        post = (perf_counter() - st) * 1000
+        if self.device == 'cuda':
+            self.peak_memory_bytes = max(self.peak_memory_bytes,
+                                         int(torch.cuda.max_memory_allocated()))
+        return detections, DetectorTiming(prep, h2d, cuda_ms, wall, post)

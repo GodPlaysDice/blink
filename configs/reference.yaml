@@ -1,0 +1,29 @@
+experiment: visdrone_vid_coco_pilot
+scope: restricted_coco_overlap_only
+primary_dataset: VisDrone2019-VID
+split: val
+model:
+  backend: torchvision
+  architecture: mobile320
+  weights: COCO_DEFAULT
+  device: cuda
+  precision: fp32
+  score_threshold: 0.40
+  evaluated_visdrone_ids: [3, 4, 6, 9, 10]
+  mapping_warning: "NO official 10-class VisDrone mAP claim; person categories deliberately excluded"
+policies:
+  - full
+  - fixed
+  - frame_diff
+  - uncertainty
+  - predictive
+experimental_design:
+  sequence_disjoint_splits: true
+  warmup_frames: 3
+  initial_fixed_intervals: [2, 4, 8, 16]
+  detector_call_budgets: [0.25, 0.5, 0.75]
+  event_iou_threshold: 0.5
+  latency_tail: 0.95
+  compare_actual_gpu_ms: true
+  separate_offline_and_paced_modes: true
+  tune_thresholds_on_dev_only: true
