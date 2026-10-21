@@ -43,3 +43,13 @@ Report detector-call fraction, GPU model-forward ms/frame, CPU tracker+gate ms/f
 4. Before/after stage-level profiler evidence for one targeted optimization.
 5. Ablations for uncertainty/novelty/refresh age/camera compensation.
 6. Evidence-linked demo showing detected vs propagated boxes and trigger timeline.
+
+## Additive hardware-aware comparison for P2
+
+Alongside the existing detector scheduling experiments, use the measured GPU critical path to select **one hardware-aware implementation change**. Preserve original B0/B1/B2/B3/P1 policy definitions and the existing dataset, accuracy, event-delay and fairness requirements.
+
+Run a controlled **2×2**: B0 unoptimized; B0 with the selected optimization; P1 unoptimized; P1 with exactly the same optimization (P2). Compare scheduling effects, hardware-optimization effects, and their interaction. When relevant also run B1 with the optimized implementation. Freeze model weights, resolution, evaluation classes and precision; vary mixed precision as an independently reported experiment, not a hidden change to P2.
+
+**Hardware observations to log:** GPU model/SM capability; operating environment; CPU/GPU time per pipeline stage; H2D and D2H sizes; detector kernels, memory/SM/Tensor Core behavior where hardware profiling supports it; launch and synchronization overhead; peak memory and paced-stream tail latency. Record profiler commands and attach traces separately from unprofiled benchmark outputs. Test CPU vs GPU versus dedicated optical flow only if practical on the chosen hardware; a tiny novelty reduction can be faster on CPU after launch/transfer cost.
+
+**Exit criterion:** P2 must have reproducible before/after *total* runtime measurements and unchanged or explicitly quantified quality. A negative result is acceptable and must be explained. See [performance.md](performance.md).
