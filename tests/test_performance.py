@@ -24,6 +24,9 @@ def test_report_reconciles_per_frame_stages_and_empty_cohorts(tmp_path, policy, 
     assert summary['p95_latency_ms'] == metrics['p95_latency_ms']
     assert summary['run_dataset_wall_s'] == metrics['run_dataset_wall_s']
     assert summary['energy']['status'] == 'unavailable' and summary['energy']['joules_per_frame'] is None
+    assert summary['pilot_quality']['f1'] == metrics['quality']['f1']
+    confirmed = metrics['quality']['events']['entrants']['detector_confirmed']
+    assert summary['pilot_quality']['new_objects_never_confirmed'] == confirmed['never_detected']
     assert summary['peak_gpu_memory_mb'] is None
     assert report['windows'][0]['end'] == 6 and report['policy']['name'] == policy.name
 

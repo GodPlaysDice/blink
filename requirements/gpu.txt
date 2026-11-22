@@ -1,5 +1,6 @@
 # Linux x86_64 CPython 3.11/3.12. The +cu126 wheels must come from PyTorch.
 -r cpu.txt
+ijson==3.4.0.post0
 --extra-index-url https://download.pytorch.org/whl/cu126
 torch==2.13.0+cu126
 torchvision==0.28.0+cu126

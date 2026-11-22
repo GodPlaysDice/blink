@@ -113,7 +113,7 @@ def make_parser() -> argparse.ArgumentParser:
     pipeline.add_argument('--data', type=Path, default=Path('data/visdrone/val'))
     pipeline.add_argument('--out', type=Path, default=Path('runs/profile-pipeline'))
     pipeline.add_argument('--policy', default='full', help='Policy name in the experiment config')
-    pipeline.add_argument('--frames', type=int, default=24,
+    pipeline.add_argument('--frames', type=int, default=8,
                           help='Maximum frames to trace from the first development window')
     return parser
 

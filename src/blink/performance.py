@@ -65,6 +65,8 @@ def performance_report(directory: str | Path) -> dict:
 
     totals['all'] = {key: totals['refresh'][key] + totals['propagated'][key] for key in fields}
     counts['all'] = counts['refresh'] + counts['propagated']
+    if counts['all'] == 0:
+        raise ValueError('Performance reporting requires at least one recorded frame')
     env = manifest['environment']
     has_cuda = env['device'] == 'cuda'
     cohorts = {name: _cohort(totals[name], counts[name], has_cuda)
@@ -74,6 +76,12 @@ def performance_report(directory: str | Path) -> dict:
         'frames', 'detector_calls', 'call_fraction', 'active_pipeline_wall_s', 'run_dataset_wall_s',
         'offline_effective_fps', 'mean_latency_ms', 'p95_latency_ms', 'paced_input_fps',
         'paced_deadline_miss_fraction')}
+    quality = metrics['quality']
+    entrants = quality['events'].get('entrants', {}).get('detector_confirmed', {})
+    summary['pilot_quality'] = {key: quality[key] for key in ('precision', 'recall', 'f1')}
+    summary['pilot_quality']['new_objects_never_confirmed'] = entrants.get('never_detected')
+    summary['pilot_quality']['new_objects_confirmed_recall_3f'] = entrants.get('event_recall_3f')
+    summary['pilot_quality']['new_object_mean_confirmed_delay_frames'] = entrants.get('mean_detected_delay_frames')
     energy = metrics['energy']
     summary['energy'] = {key: energy.get(key) for key in (
         'status', 'method', 'scope', 'reason', 'device_uuid', 'joules', 'joules_per_frame')}
@@ -87,8 +95,8 @@ def performance_report(directory: str | Path) -> dict:
         'stage_rank_by_mean_wall_ms': sorted(stages, key=stages.get, reverse=True),
         'timing_scope': {
             'cohorts': 'Each mean uses the number of input frames in that cohort.',
-            'frame': 'Result-ready frame processing; gate includes novelty. Journal writes follow this clock.',
-            'detector': 'Detector stages are nested in detect_call_ms; post includes output transfers.',
+            'frame': 'Frame processing ends when predictions are ready. Gate time includes novelty. Journal writes follow.',
+            'detector': 'Detector stages are nested in detect_call_ms. Postprocessing includes output transfers.',
             'cuda': 'CUDA events time the forward pass on the device and overlap detector_wall_ms.',
         },
     }

@@ -10,10 +10,12 @@ Use the qualified machine and the five-class reference config. The first compari
 .venv/bin/blink performance runs/dev/repeat-01/predictive
 
 .venv/bin/blink profile-pipeline --config configs/reference.yaml --data data/visdrone/val \
-    --policy full --frames 24 --out runs/trace-full
+    --policy full --frames 8 --out runs/trace-full
 .venv/bin/blink profile-pipeline --config configs/reference.yaml --data data/visdrone/val \
-    --policy predictive --frames 24 --out runs/trace-predictive
+    --policy predictive --frames 8 --out runs/trace-predictive
 ```
+
+Start with eight frames per trace. Shape and memory recording can produce large files. Increase the window once you have checked available memory and disk.
 
 Use the output paths printed by the commands if a previous run already occupies a directory. The performance report reads an existing run and ranks average wall time per input frame. It also breaks out detector refresh frames and propagated frames. Use the all-frame averages to compare policies. Compare the reduction in detector-call wall time with the extra time spent on prediction, gating and association. Check the change in active-loop FPS, result-ready p95, measured board J/frame, detection quality and new-object delay on those same runs.
 

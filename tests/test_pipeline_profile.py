@@ -95,3 +95,14 @@ def test_legacy_detector_profile_exports_native_cpu_operators(tmp_path, capsys):
     result = json.loads(capsys.readouterr().out)
     assert Path(result['trace']) == trace
     _trace_spans(trace)
+
+
+def test_cuda_capture_requires_actual_device_activity(tmp_path):
+    from blink.profiling import _trace_evidence
+
+    trace = tmp_path / 'trace.json'
+    events = [{'ph': 'X', 'cat': 'user_annotation', 'name': f'blink.frame.{name}'}
+              for name in ('decode', 'gate', 'detect', 'journal')]
+    trace.write_text(json.dumps({'traceEvents': events}))
+    with pytest.raises(ValueError, match='no device kernel events'):
+        _trace_evidence(trace, 1, 1, 'cuda')

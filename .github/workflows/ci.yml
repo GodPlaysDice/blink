@@ -50,6 +50,7 @@ jobs:
           make verify
           bundle=runs/verification/campaign/repeat-01/full
           .venv/bin/blink validate "$bundle"
+          .venv/bin/blink performance "$bundle" > "$RUNNER_TEMP/blink-performance.json"
           .venv/bin/blink rescore "$bundle"
           .venv/bin/blink watch "$bundle" --once --at 7
       - name: Verify both monitors ship in the wheel
@@ -136,7 +137,7 @@ jobs:
           constraints.write_text("".join(f"{k}=={v}\n" for k, v in locked.items()
                                          if k not in {"torch", "torchvision"}))
           PYTHON
-          python -m pip install -c "$RUNNER_TEMP/cpu-model-constraints.txt" -r "$RUNNER_TEMP/cpu-model.txt" --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          python -m pip install -c "$RUNNER_TEMP/cpu-model-constraints.txt" ijson -r "$RUNNER_TEMP/cpu-model.txt" --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
           python -m pip check
       - name: Verify pretrained inference, checkpoint identity, timing, replay and profiler traces
         env:

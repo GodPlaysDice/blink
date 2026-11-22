@@ -1,10 +1,11 @@
 """Collect a diagnostic trace of the same frame loop used for benchmark runs."""
 from __future__ import annotations
 
-import json
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+
+import ijson
 
 from .artifacts import atomic_json, read_bundle, reserve_directory
 from .campaign import detector_from_config
@@ -40,18 +41,18 @@ class PipelineProfiler:
 
 
 def _trace_evidence(path: Path, frames: int, calls: int, device: str) -> dict:
-    with path.open(encoding='utf-8') as stream:
-        events = json.load(stream)['traceEvents']
     stages = Counter()
     kernels = 0
-    for event in events:
-        if event.get('ph') != 'X':
-            continue
-        name = event.get('name', '')
-        if event.get('cat') == 'user_annotation' and name.startswith('blink.'):
-            stages[name] += 1
-        elif event.get('cat') == 'kernel':
-            kernels += 1
+    # A short operator trace can occupy hundreds of MB. Read one event at a time.
+    with path.open('rb') as stream:
+        for event in ijson.items(stream, 'traceEvents.item'):
+            if event.get('ph') != 'X':
+                continue
+            name = event.get('name', '')
+            if event.get('cat') == 'user_annotation' and name.startswith('blink.'):
+                stages[name] += 1
+            elif event.get('cat') == 'kernel':
+                kernels += 1
     for stage, expected in (('decode', frames), ('gate', frames), ('detect', calls), ('journal', frames)):
         if stages[f'blink.frame.{stage}'] != expected:
             raise ValueError(f'Incomplete profile: expected {expected} {stage} ranges, '
