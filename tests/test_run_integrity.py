@@ -1,0 +1,144 @@
+import csv
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from blink.artifacts import validate_bundle
+from blink.detectors import ToyDetector
+from blink.policies import Policy
+from blink.runner import run_dataset
+from blink.synthetic import generate
+
+
+def _status(path):
+    return json.loads((path / 'status.json').read_text())
+
+
+def test_killed_process_keeps_completed_frames_and_retry_isolated(tmp_path):
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    original = tmp_path / 'run'
+    script = """
+import sys, time
+from pathlib import Path
+from blink.detectors import ToyDetector
+from blink.runner import run_dataset
+from blink.policies import Policy
+class BlockOnSecond(ToyDetector):
+    calls = 0
+    def detect(self, image):
+        self.calls += 1
+        if self.calls == 2:
+            time.sleep(60)
+        return super().detect(image)
+run_dataset(Path(sys.argv[1]), Path(sys.argv[2]), BlockOnSecond(), Policy('full'), warmup=0)
+"""
+    proc = subprocess.Popen([sys.executable, '-c', script, str(data), str(original)])
+    try:
+        events = original / 'frames.jsonl'
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if events.is_file() and events.stat().st_size > 0:
+                break
+            assert proc.poll() is None, 'fixture child exited before producing its first record'
+            time.sleep(0.01)
+        assert events.is_file() and events.stat().st_size > 0
+        assert json.loads(events.read_text())['frame_index'] == 1
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+    assert _status(original)['status'] == 'running'
+    with pytest.raises(ValueError, match='Incomplete'):
+        validate_bundle(original)
+    retry = run_dataset(data, original, ToyDetector(), Policy('full'), limit_frames=3, warmup=0)
+    path = Path(retry['run_dir'])
+    assert path != original
+    assert validate_bundle(path)['frames'] == 3
+    assert json.loads(events.read_text())['frame_index'] == 1
+
+
+def test_bundle_integrity_and_inclusive_timing(tmp_path, monkeypatch):
+    from blink import runner
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    output = tmp_path / 'run'
+    original_export = runner._export_visdrone
+    def slow_export(path, preds):
+        time.sleep(.015)
+        original_export(path, preds)
+    monkeypatch.setattr(runner, '_export_visdrone', slow_export)
+    result = run_dataset(data, output, ToyDetector(), Policy('fixed', interval=3), warmup=1)
+    checked = validate_bundle(output)
+    assert checked['run_dataset_wall_s'] == result['run_dataset_wall_s']
+    assert result['prediction_export_wall_s'] >= .014
+    assert (result['run_dataset_wall_s'] >= result['active_pipeline_wall_s']
+            + result['prediction_export_wall_s'] + result['warmup_wall_s'])
+    assert result['offline_effective_fps'] == pytest.approx(8 / result['active_pipeline_wall_s'])
+    with (output / 'timings.csv').open(newline='') as stream:
+        for row in csv.DictReader(stream):
+            assert float(row['detect_call_ms']) >= float(row['detector_wall_ms'])
+            assert (float(row['detect_call_ms']) > 0) == bool(int(row['action']))
+    with (output / 'frames.jsonl').open('a') as stream:
+        stream.write('{}\n')
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        validate_bundle(output)
+
+
+def test_source_window_keeps_ids_and_local_clock(tmp_path):
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    seq = next((data / 'sequences').iterdir())
+    for image in seq.iterdir():
+        number = int(image.stem.removeprefix('img'))
+        image.rename(image.with_name(f'img{number + 100:07d}{image.suffix}'))
+    annotation = data / 'annotations' / f'{seq.name}.txt'
+    lines = []
+    for line in annotation.read_text().splitlines():
+        index, rest = line.split(',', 1)
+        lines.append(f'{int(index) + 100},{rest}')
+    annotation.write_text('\n'.join(lines) + '\n')
+    out = tmp_path / 'clip'
+    result = run_dataset(data, out, ToyDetector(), Policy('fixed', interval=2), warmup=0,
+                         windows=[{'sequence': seq.name, 'start': 101, 'end': 104}])
+    assert validate_bundle(out)['frames'] == 4
+    assert result['detector_calls'] == 2
+    rows = [json.loads(line) for line in (out / 'frames.jsonl').read_text().splitlines()]
+    assert [r['frame_index'] for r in rows] == [101, 102, 103, 104]
+    assert [r['timing']['action'] for r in rows] == [1, 0, 1, 0]
+    assert rows[0]['timing']['reason'] == 'initial'
+    assert rows[0]['timing']['clip_timestamp_s'] == 0
+    assert rows[0]['timing']['source_timestamp_s'] == pytest.approx(100 / 15)
+    assert (data / rows[0]['frame_path']).is_file()
+
+
+def test_reset_memory_even_when_warmup_disabled(tmp_path):
+    class Detector(ToyDetector):
+        peak_memory_bytes = 321
+        resets = 0
+
+        def reset_peak_memory(self):
+            self.peak_memory_bytes = 0
+            self.resets += 1
+
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    det = Detector()
+    for refresh in (4, 12):
+        result = run_dataset(data, tmp_path / 'run', det, Policy('fixed', max_refresh=refresh),
+                             warmup=0)
+        assert result['peak_gpu_memory_mb'] == 0
+        manifest = json.loads((Path(result['run_dir']) / 'manifest.json').read_text())
+        assert manifest['tracker_max_age'] == 16
+    assert det.resets == 2
+
+
+def test_concurrent_reservations_get_independent_directories(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from blink.artifacts import reserve_directory
+
+    requested = tmp_path / 'full'
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        names = list(pool.map(reserve_directory, [requested] * 4))
+    assert requested in names
+    assert len(set(names)) == len(names)
+    assert all(path.is_dir() for path in names)

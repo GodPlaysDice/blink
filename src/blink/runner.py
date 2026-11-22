@@ -1,34 +1,52 @@
-"""Single-process causal detector/propagator with stage-level timing.
-
-Policy comparisons execute model calls for real; there is NO inference caching
-or GT access on the decision path. Evaluator runs only after sequence completion.
-"""
+"""Causal frame processing, benchmark clocks and reproducible run artifacts."""
 from __future__ import annotations
+
 import csv
+import hashlib
 import json
-import os
+import math
 import platform
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from statistics import mean
+
 import cv2
-from .data import discover_sequences
-from .detectors import ToyDetector, TorchvisionDetector
+
+from .artifacts import atomic_json, file_hashes, reserve_directory, start_receipt
+from .data import discover_sequences, input_fingerprint
+from .detectors import DetectorTiming, TorchvisionDetector
+from .energy import EnergyMeter, cuda_device_uuid, summarize_energy
 from .evaluation import aggregate_evaluations, evaluate_sequence
 from .policies import Policy, novelty_score
 from .tracking import SceneTracker
 from .types import Detection, Frame
 
 
-def commit_sha() -> str | None:
-    try:
-        return subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True,
+def _source_identity() -> dict:
+    module_root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted([*module_root.glob('*.py'), module_root / 'watch.html']):
+        if path.is_file():
+            digest.update(path.name.encode('utf-8') + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+    info = {'source_sha256': digest.hexdigest(), 'git_commit': None, 'git_dirty': None}
+    # A non-editable install can be nested inside an unrelated checkout.
+    # Only attach its Git revision when Git tracks this exact runner.
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(module_root), *args], text=True,
                                        stderr=subprocess.DEVNULL).strip()
+    try:
+        git('ls-files', '--error-unmatch', 'runner.py')
+        info['git_commit'] = git('rev-parse', 'HEAD')
+        info['git_dirty'] = bool(git('status', '--porcelain', '--untracked-files=normal', '--',
+                                     ':(top)src/blink', ':(top)configs', ':(top)requirements',
+                                     ':(top)scripts', ':(top)pyproject.toml'))
     except (OSError, subprocess.CalledProcessError):
-        return None
+        pass
+    return info
 
 
 def device_info(detector) -> dict:
@@ -36,206 +54,282 @@ def device_info(detector) -> dict:
             'processor': platform.processor(), 'opencv': cv2.__version__,
             'detector_name': detector.name, 'device': detector.device,
             'checkpoint_hash': detector.checkpoint_hash,
-            'checkpoint_description': detector.weights_description,
-            'git_commit': commit_sha()}
+            'checkpoint_description': detector.weights_description, **_source_identity()}
     if isinstance(detector, TorchvisionDetector):
         data['torch'] = detector.torch.__version__
         import torchvision
         data['torchvision'] = torchvision.__version__
         if detector.device == 'cuda':
-            data['cuda_version'] = detector.torch.version.cuda
-            data['gpu_name'] = detector.torch.cuda.get_device_name()
+            cuda = detector.torch.cuda
+            props = cuda.get_device_properties(cuda.current_device())
+            try:
+                uuid = cuda_device_uuid(detector)
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                uuid = None
+            data.update(cuda_version=detector.torch.version.cuda, gpu_name=props.name,
+                        gpu_uuid=uuid, gpu_driver=None)
+            try:
+                output = subprocess.check_output(
+                    ['nvidia-smi', '--query-gpu=uuid,driver_version', '--format=csv,noheader'],
+                    text=True, stderr=subprocess.DEVNULL, timeout=5)
+                rows = list(csv.reader(output.splitlines(), skipinitialspace=True))
+                if rows:
+                    # Driver version is host-wide. Never assume CUDA ordinal and
+                    # physical-board index coincide under CUDA_VISIBLE_DEVICES.
+                    data['gpu_driver'] = rows[0][1]
+            except (OSError, IndexError, subprocess.SubprocessError):
+                pass
     return data
-
-
-def _dump_json(path: Path, data: dict) -> None:
-    path.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False)
-                    + '\n', encoding='utf-8')
 
 
 def _quantile(values: list[float], quantile: float) -> float:
     if not values:
         return 0.0
-    values = sorted(values)
-    rank = (len(values) - 1) * quantile
+    ordered = sorted(values)
+    rank = (len(ordered) - 1) * quantile
     lo = int(rank)
-    hi = min(lo + 1, len(values) - 1)
-    return values[lo] + (values[hi] - values[lo]) * (rank - lo)
+    hi = min(lo + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
 
 
 def _export_visdrone(path: Path, preds: dict[int, list[Detection]]) -> None:
-    # Official result files use target_id=-1, truncation=-1, occlusion=-1.
-    # For COCO pilot these are 5-class files; NOT official ten-class scores.
-    with path.open('w', encoding='utf-8') as handle:
-        for i, dets in sorted(preds.items()):
+    with path.open('x', encoding='utf-8') as handle:
+        for index, dets in preds.items():
             for det in dets:
                 x, y, w, h = det.box.xywh()
-                handle.write(f'{i},-1,{x:.2f},{y:.2f},{w:.2f},{h:.2f},'
+                handle.write(f'{index},-1,{x:.2f},{y:.2f},{w:.2f},{h:.2f},'
                              f'{det.score:.5f},{det.label},-1,-1\n')
+
+
+def _decode(frame: Frame):
+    image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f'Cannot decode image {frame.path}')
+    return image
+
+
+def _render_video(path, seq, outputs, timings, fps):
+    """Render completed decisions offline. Encoding cannot affect scored frames."""
+    first = _decode(seq[0])
+    h, w = first.shape[:2]
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
+    try:
+        if not writer.isOpened():
+            raise OSError(f'Video writer could not open {path}')
+        for frame, row in zip(seq, timings):
+            display = first if frame is seq[0] else _decode(frame)
+            for det in outputs[frame.index]:
+                x1, y1, x2, y2 = (round(v) for v in det.box.xyxy())
+                color = (0, 225, 0) if det.source == 'detector' else (0, 165, 255)
+                cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(display, f"frame {frame.index} | detect={row['action']} | {row['reason']}",
+                        (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+            writer.write(display)
+    finally:
+        writer.release()
+
+
+def _run_sequence(seq, data, policy, detector, tracker_max_age, fps, paced,
+                  origin, events, csv_stream, csv_writer, meter):
+    tracker = SceneTracker(max_age=tracker_max_age)
+    latest_detector_step = 0
+    previous = None
+    predictions = {}
+    timings = []
+    meter.start()
+    seq_start = time.monotonic()
+    for step, frame in enumerate(seq, start=1):
+        offset = (frame.index - seq[0].index) / fps
+        scheduled = seq_start + offset
+        if paced:
+            pause = scheduled - time.monotonic()
+            if pause > 0:
+                time.sleep(pause)
+        start = time.monotonic()
+        available = scheduled if paced else start
+        image = _decode(frame)
+        decode_ms = (time.monotonic() - start) * 1000
+        predict_ms = novelty_ms = novelty = association_ms = 0.0
+        camera_compensated = False
+        propagated = []
+        if step > 1 and policy.name != 'full':
+            ts = time.monotonic()
+            propagated = tracker.predict(image)
+            predict_ms = (time.monotonic() - ts) * 1000
+            if policy.needs_novelty:
+                novelty, novelty_ms, camera_compensated = novelty_score(
+                    previous, image, policy.compensate_camera)
+        ts = time.monotonic()
+        age = step - latest_detector_step
+        uncertainty = tracker.uncertainty
+        run_detector, reason = policy.decide(step, age, novelty, uncertainty)
+        gate_ms = (time.monotonic() - ts) * 1000 + novelty_ms
+        measures = DetectorTiming()
+        if run_detector:
+            ts = time.monotonic()
+            dets, measures = detector.detect(image)
+            # External clock covers the complete call, including returned Python boxes.
+            detect_call_ms = (time.monotonic() - ts) * 1000
+            if policy.name != 'full':
+                ts = time.monotonic()
+                dets = tracker.observe(image, dets)
+                association_ms = (time.monotonic() - ts) * 1000
+            latest_detector_step = step
+        else:
+            dets, detect_call_ms = propagated, 0.0
+        predictions[frame.index] = dets
+        finished = time.monotonic()
+        latency_ms = (finished - available) * 1000
+        previous = image
+        row = {'sequence': frame.sequence, 'frame_index': frame.index,
+               'source_timestamp_s': (frame.index - 1) / fps, 'clip_timestamp_s': offset,
+               'scheduled_arrival_s': scheduled - origin if paced else None,
+               'available_at_s': available - origin, 'finished_at_s': finished - origin,
+               'action': int(run_detector), 'reason': reason,
+               'refresh_age': age, 'novelty_score': round(novelty, 8),
+               'uncertainty_score': round(uncertainty, 8),
+               'camera_compensated': int(camera_compensated),
+               'decode_ms': decode_ms, 'predict_ms': predict_ms, 'gate_ms': gate_ms,
+               'association_ms': association_ms, 'preprocess_ms': measures.preprocess_ms,
+               'h2d_ms': measures.h2d_ms, 'detector_cuda_ms': measures.detector_cuda_ms,
+               'detector_wall_ms': measures.detector_wall_ms, 'detect_call_ms': detect_call_ms,
+               'post_ms': measures.post_ms, 'frame_processing_ms': (finished - start) * 1000,
+               'latency_ms': latency_ms, 'deadline_missed': int(paced and latency_ms > 1000 / fps),
+               'objects': len(dets), 'power_w': meter.latest_power_w}
+        timings.append(row)
+        event = {'sequence': frame.sequence, 'frame_index': frame.index,
+                 'frame_path': frame.path.relative_to(data).as_posix(), 'timing': row,
+                 'objects': [{'box': d.box.xyxy(), 'label': d.label, 'score': d.score,
+                              'track_id': d.track_id, 'source': d.source} for d in dets]}
+        if csv_writer is None:
+            csv_writer = csv.DictWriter(csv_stream, fieldnames=list(row))
+            csv_writer.writeheader()
+        csv_writer.writerow(row)
+        events.write(json.dumps(event, separators=(',', ':'), allow_nan=False) + '\n')
+        # A killed run retains all completed records. A live reader can follow
+        # frames.jsonl without polling the model or mutating pipeline state.
+        csv_stream.flush()
+        events.flush()
+    active_wall = time.monotonic() - seq_start
+    energy = meter.stop(sequence=seq[0].sequence, frames=len(seq))
+    return predictions, timings, csv_writer, active_wall, energy
 
 
 def run_dataset(data: Path, out: Path, detector, policy: Policy,
                 limit_sequences: int = 0, limit_frames: int = 0,
                 fps: float = 15.0, paced: bool = False, warmup: int = 2,
-                save_video: bool = False) -> dict:
-    if fps <= 0:
-        raise ValueError('fps must be positive')
-    sequences = discover_sequences(data, limit_sequences, limit_frames)
-    out.mkdir(parents=True, exist_ok=True)
-    predictions_dir = out / 'predictions_visdrone'
-    predictions_dir.mkdir(exist_ok=True)
-    timings, outputs, evaluations = [], [], []
-    processed = 0
-    calls = 0
-    first_frame = cv2.imread(str(sequences[0][0].path))
-    if first_frame is None:
-        raise ValueError(f'Cannot decode first frame {sequences[0][0].path}')
-    if warmup:
-        detector.warmup(first_frame, warmup)
-    started = time.perf_counter()
-    active_pipeline_wall_s = 0.0
-    for seq in sequences:
-        tracker = SceneTracker(max_age=max(policy.max_refresh * 2, 16))
-        latest_detector_index = 0
-        previous = None
-        outputs_seq = {}
-        writer = None
-        if save_video:
-            dst_video = out / f'{seq[0].sequence}_{policy.name}.mp4'
-            video_first_frame = cv2.imread(str(seq[0].path))
-            if video_first_frame is None:
-                raise ValueError(f'Unable to decode {seq[0].path}')
-            writer = cv2.VideoWriter(str(dst_video), cv2.VideoWriter_fourcc(*'mp4v'),
-                                     fps, (video_first_frame.shape[1], video_first_frame.shape[0]))
-            if not writer.isOpened():
-                raise IOError('cv2.VideoWriter could not initialize; disable --video')
-        seq_start = time.perf_counter()
-        for frame in seq:
-            scheduled_arrival = seq_start + (frame.index - 1) / fps
-            if paced:
-                pause = scheduled_arrival - time.perf_counter()
-                if pause > 0:
-                    time.sleep(pause)
-            available_at = scheduled_arrival if paced else time.perf_counter()
-            start = time.perf_counter()
-            image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
-            if image is None:
-                raise ValueError(f'Corrupt image {frame.path}')
-            decode_ms = (time.perf_counter() - start) * 1000
-            predict_ms = 0.0
-            novelty_ms = 0.0
-            novelty = 0.0
-            camera_compensated = False
-            association_ms = 0.0
-            propagated = []
-            if frame.index > 1 and policy.name != 'full':
-                ts = time.perf_counter()
-                propagated = tracker.predict(image)
-                predict_ms = (time.perf_counter() - ts) * 1000
-                if policy.needs_novelty:
-                    novelty, novelty_ms, camera_compensated = novelty_score(
-                        previous, image, policy.compensate_camera)
-            ts = time.perf_counter()
-            age = frame.index - latest_detector_index
-            decision_uncertainty = tracker.uncertainty
-            run_detector, reason = policy.decide(frame.index, age,
-                                                  novelty, decision_uncertainty)
-            gate_ms = (time.perf_counter() - ts) * 1000 + novelty_ms
-            if run_detector:
-                dets, measures = detector.detect(image)
-                calls += 1
-                if policy.name != 'full':
-                    association_start = time.perf_counter()
-                    dets = tracker.observe(image, dets)
-                    association_ms = (time.perf_counter() - association_start) * 1000
-                latest_detector_index = frame.index
-            else:
-                dets = propagated
-                from .detectors import DetectorTiming
-                measures = DetectorTiming()
-            previous = image
-            outputs_seq[frame.index] = dets
-            outputs.append({'sequence': frame.sequence, 'frame_index': frame.index,
-                            'objects': [{'box': d.box.xyxy(), 'label': d.label,
-                                         'score': d.score, 'track_id': d.track_id,
-                                         'source': d.source} for d in dets]})
-            processed += 1
-            if writer:
-                display = image.copy()
-                for d in dets:
-                    x1, y1, x2, y2 = (round(a) for a in d.box.xyxy())
-                    color = (0, 225, 0) if d.source == 'detector' else (0, 165, 255)
-                    cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(display, f'{policy.name} | detect={int(run_detector)} | {reason}',
-                            (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-                writer.write(display)
-            finished = time.perf_counter()
-            elapsed_ms = (finished - available_at) * 1000
-            frame_processing_ms = (finished - start) * 1000
-            deadline_ms = 1000.0 / fps
-            row = {'sequence': frame.sequence, 'frame_index': frame.index,
-                   'source_timestamp_s': (frame.index - 1) / fps,
-                   'action': int(run_detector), 'reason': reason,
-                   'refresh_age': age, 'novelty_score': round(novelty, 8),
-                   'uncertainty_score': round(decision_uncertainty, 8),
-                   'camera_compensated': int(camera_compensated),
-                   'decode_ms': decode_ms, 'predict_ms': predict_ms,
-                   'gate_ms': gate_ms, 'association_ms': association_ms,
-                   'preprocess_ms': measures.preprocess_ms,
-                   'h2d_ms': measures.h2d_ms,
-                   'detector_cuda_ms': measures.detector_cuda_ms,
-                   'detector_wall_ms': measures.detector_wall_ms,
-                   'post_ms': measures.post_ms,
-                   'frame_processing_ms': frame_processing_ms,
-                   'latency_ms': elapsed_ms,
-                   'deadline_missed': int(paced and elapsed_ms > deadline_ms),
-                   'objects': len(dets)}
-            timings.append(row)
-        if writer:
-            writer.release()
-        _export_visdrone(predictions_dir / f'{seq[0].sequence}.txt', outputs_seq)
-        active_pipeline_wall_s += time.perf_counter() - seq_start
-        evaluations.append(evaluate_sequence(seq, outputs_seq, detector.supported_classes, fps=fps))
-    # Throughput excludes metric evaluation, serialization, and warmup. With --video,
-    # visual rendering adds overhead; benchmark runs must disable --video.
-    total_wall = active_pipeline_wall_s
-    with (out / 'frames.jsonl').open('w', encoding='utf-8') as handle:
-        for item in outputs:
-            handle.write(json.dumps(item) + '\n')
-    with (out / 'timings.csv').open('w', encoding='utf-8', newline='') as handle:
-        writer_csv = csv.DictWriter(handle, fieldnames=list(timings[0]))
-        writer_csv.writeheader()
-        writer_csv.writerows(timings)
-    result = {'policy': asdict(policy), 'dataset': str(Path(data).resolve()),
-              'frames': processed, 'sequences': len(sequences),
-              'detector_calls': calls, 'call_fraction': calls / processed,
-              'gpu_detector_ms_per_frame': sum(t['detector_cuda_ms'] for t in timings) / processed,
-              'cpu_prediction_gate_ms_per_frame': sum(t['predict_ms'] + t['gate_ms']
-                                                       for t in timings) / processed,
-              'cpu_tracking_gate_ms_per_frame': sum(t['predict_ms'] + t['gate_ms']
-                         + t['association_ms'] for t in timings) / processed,
-              'mean_frame_processing_ms': mean(t['frame_processing_ms'] for t in timings),
-              'mean_latency_ms': mean(t['latency_ms'] for t in timings),
-              'p95_latency_ms': _quantile([t['latency_ms'] for t in timings], .95),
-              'p95_refresh_frame_ms': _quantile([t['frame_processing_ms'] for t in timings
-                                                if t['action'] == 1], .95),
-              'offline_effective_fps': processed / total_wall if not paced else None,
-              'paced_input_fps': fps if paced else None,
-              'paced_deadline_miss_fraction': (sum(t['deadline_missed'] for t in timings)
-                                               / processed) if paced else None,
-              'peak_gpu_memory_mb': getattr(detector, 'peak_memory_bytes', 0) / 1e6,
-              'quality': aggregate_evaluations(evaluations),
-              'per_sequence_quality': [{ 'sequence': s[0].sequence,
-                                          'tp': m['tp'], 'fp': m['fp'], 'fn': m['fn'],
-                                          'f1': m['f1'], 'event_recall_3f':
-                                          m['events']['event_recall_3f']}
-                                      for s, m in zip(sequences, evaluations)],
-              'limitations': ['Detector GPU time is CUDA forward pass only (not total GPU busy time).',
-                              'No video recording during benchmark runs: --video adds overhead.',
-                              'Scores are restricted-class pilot metrics, NOT official VisDrone AP.',
-                              'CPU + CUDA timelines must be examined separately for overlap.',
-                              'Source timestamps use a declared constant FPS, not dataset capture metadata.'],
-              'environment': device_info(detector)}
-    _dump_json(out / 'metrics.json', result)
-    _dump_json(out / 'manifest.json', result['environment'])
-    return result
+                save_video: bool = False, *, windows=None, tracker_max_age: int = 16,
+                config: dict | None = None, energy_meter=None,
+                iou_threshold: float = 0.5) -> dict:
+    """Run once. The outer clock includes setup, scoring, export and all artifact writes.
+
+    status.json is the timing receipt, written immediately after the measured
+    payload and its checksums. The cost of publishing that receipt is excluded.
+    """
+    origin = time.monotonic()
+    if not math.isfinite(fps) or fps <= 0 or warmup < 0 or tracker_max_age < 1:
+        raise ValueError('fps and tracker_max_age must be positive and warmup nonnegative')
+    if not math.isfinite(iou_threshold) or not 0 < iou_threshold <= 1:
+        raise ValueError('iou_threshold must be in (0, 1]')
+    data = Path(data).resolve()
+    out = reserve_directory(Path(out))
+    receipt = start_receipt(out)
+    try:
+        sequences = discover_sequences(data, limit_sequences, limit_frames, windows=windows)
+        actual_windows = [{'sequence': s[0].sequence, 'start': s[0].index, 'end': s[-1].index}
+                          for s in sequences]
+        env = device_info(detector)
+        classes = list(detector.supported_classes)
+        model = {'name': detector.name, 'architecture': getattr(detector, 'architecture', None),
+                 'precision': getattr(detector, 'precision', None),
+                 'score_threshold': getattr(detector, 'threshold', None),
+                 'label_map': getattr(detector, 'label_map', None),
+                 'checkpoint_hash': detector.checkpoint_hash,
+                 'weights_description': detector.weights_description, 'supported_classes': classes}
+        plan = config if config is not None else {}
+        scoring = {'classes': classes, 'fps': fps, 'iou_threshold': iou_threshold}
+        manifest = {**env, 'schema_version': 1, 'run_id': receipt['run_id'], 'environment': env,
+                    'model': model, 'dataset': str(data), 'windows': actual_windows,
+                    'input_sha256': input_fingerprint(data, sequences), 'policy': asdict(policy),
+                    'supported_classes': classes, 'scoring': scoring, 'fps': fps, 'paced': paced,
+                    'warmup': warmup, 'save_video': save_video, 'tracker_max_age': tracker_max_age,
+                    'clock': 'time.monotonic', 'origin_monotonic_s': origin, 'config': plan}
+        atomic_json(out / 'manifest.json', manifest)
+        pred_dir = out / 'predictions_visdrone'
+        pred_dir.mkdir()
+        warm_start = time.monotonic()
+        if warmup:
+            detector.warmup(_decode(sequences[0][0]), warmup)
+        if hasattr(detector, 'reset_peak_memory'):
+            detector.reset_peak_memory()
+        warm_wall = time.monotonic() - warm_start
+        all_timings, evaluations, intervals = [], [], []
+        active_wall = 0.0
+        export_wall = scoring_wall = rendering_wall = 0.0
+        csv_writer = None
+        meter_context = (EnergyMeter.for_detector(detector) if energy_meter is None
+                         else nullcontext(energy_meter))
+        with meter_context as meter, (out / 'frames.jsonl').open('x', encoding='utf-8') as events, (
+                out / 'timings.csv').open('x', encoding='utf-8', newline='') as csv_stream:
+            for seq in sequences:
+                preds, rows, csv_writer, seconds, interval = _run_sequence(
+                    seq, data, policy, detector, tracker_max_age, fps, paced,
+                    origin, events, csv_stream, csv_writer, meter)
+                active_wall += seconds
+                intervals.append(interval)
+                all_timings.extend(rows)
+                seq_name = seq[0].sequence
+                ts = time.monotonic()
+                _export_visdrone(pred_dir / f'{seq_name}.txt', preds)
+                export_wall += time.monotonic() - ts
+                ts = time.monotonic()
+                evaluation = evaluate_sequence(seq, preds, detector.supported_classes,
+                                               threshold=iou_threshold, fps=fps)
+                evaluations.append({'sequence': seq_name, **evaluation,
+                                    'event_recall_3f': evaluation['events']['event_recall_3f']})
+                scoring_wall += time.monotonic() - ts
+                if save_video:
+                    ts = time.monotonic()
+                    _render_video(out / f'{seq_name}_{policy.name}.mp4', seq, preds, rows, fps)
+                    rendering_wall += time.monotonic() - ts
+        n = len(all_timings)
+        refresh = [r for r in all_timings if r['action']]
+        def avg(key):
+            return mean(r[key] for r in all_timings)
+
+        result = {'run_id': receipt['run_id'], 'run_dir': str(out), 'policy': asdict(policy),
+                  'dataset': str(data), 'scoring': scoring, 'frames': n, 'sequences': len(sequences),
+                  'detector_calls': len(refresh), 'call_fraction': len(refresh) / n,
+                  'warmup_calls': warmup, 'warmup_wall_s': warm_wall,
+                  'active_pipeline_wall_s': active_wall, 'prediction_export_wall_s': export_wall,
+                  'scoring_wall_s': scoring_wall, 'rendering_wall_s': rendering_wall,
+                  'gpu_detector_ms_per_frame': avg('detector_cuda_ms'),
+                  'detect_call_ms_per_frame': avg('detect_call_ms'),
+                  'mean_detect_call_ms': mean(r['detect_call_ms'] for r in refresh),
+                  'cpu_prediction_gate_ms_per_frame': avg('predict_ms') + avg('gate_ms'),
+                  'cpu_tracking_gate_ms_per_frame': avg('predict_ms') + avg('gate_ms') + avg('association_ms'),
+                  'mean_frame_processing_ms': avg('frame_processing_ms'),
+                  'mean_latency_ms': avg('latency_ms'),
+                  'p95_latency_ms': _quantile([r['latency_ms'] for r in all_timings], .95),
+                  'p95_refresh_frame_ms': _quantile([r['frame_processing_ms'] for r in refresh], .95),
+                  'offline_effective_fps': n / active_wall if not paced else None,
+                  'paced_input_fps': fps if paced else None,
+                  'paced_deadline_miss_fraction': avg('deadline_missed') if paced else None,
+                  'peak_gpu_memory_mb': getattr(detector, 'peak_memory_bytes', 0) / 1e6,
+                  'energy': summarize_energy(intervals), 'quality': aggregate_evaluations(evaluations),
+                  'per_sequence_quality': evaluations, 'environment': env,
+                  'limitations': ['CUDA time measures model forward only. CPU and GPU timelines may overlap.',
+                                  'Active sequence time includes frame journaling and any pacing waits.',
+                                  'Source timestamps assume a declared constant FPS.',
+                                  'Scores are class-restricted pilot metrics.']}
+        atomic_json(out / 'metrics.json', result)
+        hashes = file_hashes(out)
+        wall_s = time.monotonic() - origin
+        atomic_json(out / 'status.json', {**receipt, 'status': 'complete',
+                    'files_sha256': hashes, 'run_dataset_wall_s': wall_s})
+        return {**result, 'run_dataset_wall_s': wall_s}
+    except BaseException as error:
+        # SIGKILL leaves the initial 'running' receipt; consumers reject both states.
+        atomic_json(out / 'status.json', {**receipt, 'status': 'failed',
+                                          'error_type': type(error).__name__, 'error': str(error)})
+        raise

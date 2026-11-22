@@ -154,3 +154,19 @@ def test_mig_identity_available_without_board_attribution(monkeypatch):
     with EnergyMeter.for_detector(detector) as meter:
         assert meter.board is None
         assert 'MIG' in meter.reason
+
+
+def test_runner_counts_detector_skips_in_energy_denominator(tmp_path):
+    from blink.detectors import ToyDetector
+    from blink.policies import Policy
+    from blink.runner import run_dataset
+    from blink.synthetic import generate
+
+    data = generate(tmp_path / 'data', frames=12, size=100)
+    with EnergyMeter(Board((2000, 122000))) as fixture_meter:
+        result = run_dataset(data, tmp_path / 'out', ToyDetector(),
+                             Policy('fixed', interval=4), energy_meter=fixture_meter)
+    assert 0 < result['detector_calls'] < 12
+    assert result['energy']['joules'] == 120
+    assert result['energy']['frames'] == 12
+    assert result['energy']['joules_per_frame'] == 10

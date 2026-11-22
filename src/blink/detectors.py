@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
+from urllib.parse import urlparse
 import cv2
 import numpy as np
 from .data import COCO_TO_VISDRONE, COCO_PILOT_CLASSES, VISDRONE_CLASSES, sha256
@@ -16,6 +17,7 @@ class DetectorTiming:
     detector_cuda_ms: float = 0.0
     detector_wall_ms: float = 0.0
     post_ms: float = 0.0
+    detect_call_ms: float = 0.0
 
 
 class ToyDetector:
@@ -44,7 +46,7 @@ class ToyDetector:
                 if area >= 16 and w > 1 and h > 1:
                     candidates.append(Detection(Box(x, y, x + w, y + h), label, 1.0))
         elapsed = (perf_counter() - st) * 1000
-        return candidates, DetectorTiming(detector_wall_ms=elapsed)
+        return candidates, DetectorTiming(detector_wall_ms=elapsed, detect_call_ms=elapsed)
 
 
 class TorchvisionDetector:
@@ -71,7 +73,6 @@ class TorchvisionDetector:
         self.architecture = architecture
         self.threshold = score_threshold
         self.name = f'torchvision-{architecture}'
-        self.checkpoint_hash = 'torchvision-coco-pretrained'
         if architecture == 'mobile320':
             from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_320_fpn as builder
             from torchvision.models.detection import FasterRCNN_MobileNet_V3_Large_320_FPN_Weights as W
@@ -81,8 +82,22 @@ class TorchvisionDetector:
         else:
             raise ValueError('architecture must be mobile320 or resnet50fpnv2')
         if checkpoint is None:
-            self.model = builder(weights=W.DEFAULT, progress=True)
-            self.weights_description = f'{W.DEFAULT.name}: COCO; 5-class restricted pilot'
+            weights = W.COCO_V1
+            filename = Path(urlparse(weights.url).path).name
+            weight_path = Path(torch.hub.get_dir()) / 'checkpoints' / filename
+            # Verify previously cached weights too. TorchVision only checks the
+            # published digest prefix while downloading a new file.
+            prefix = Path(filename).stem.rsplit('-', 1)[-1]
+            if not 8 <= len(prefix) <= 64 or any(c not in '0123456789abcdef' for c in prefix):
+                raise ValueError(f'The selected weights have no published hash in {filename}')
+            if not weight_path.is_file():
+                torch.hub.load_state_dict_from_url(weights.url, check_hash=True,
+                                                   map_location='cpu', weights_only=True)
+            self.checkpoint_hash = sha256(weight_path)
+            if not self.checkpoint_hash.startswith(prefix):
+                raise ValueError(f'Weight file failed SHA-256 verification: {weight_path}')
+            self.model = builder(weights=weights, progress=True)
+            self.weights_description = f'{weights.name}: COCO; 5-class restricted pilot'
             self.supported_classes = COCO_PILOT_CLASSES
             self.label_map = dict(COCO_TO_VISDRONE)
         else:
@@ -110,12 +125,16 @@ class TorchvisionDetector:
     def warmup(self, frame: np.ndarray, repetitions: int = 2) -> None:
         for _ in range(repetitions):
             self.detect(frame)
+
+    def reset_peak_memory(self) -> None:
+        self.peak_memory_bytes = 0
         if self.device == 'cuda':
             self.torch.cuda.reset_peak_memory_stats()
 
     def detect(self, frame: np.ndarray) -> tuple[list[Detection], DetectorTiming]:
+        call_started = perf_counter()
         torch = self.torch
-        st = perf_counter()
+        st = call_started
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         tensor = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
         prep = (perf_counter() - st) * 1000
@@ -157,4 +176,5 @@ class TorchvisionDetector:
         if self.device == 'cuda':
             self.peak_memory_bytes = max(self.peak_memory_bytes,
                                          int(torch.cuda.max_memory_allocated()))
-        return detections, DetectorTiming(prep, h2d, cuda_ms, wall, post)
+        return detections, DetectorTiming(prep, h2d, cuda_ms, wall, post,
+                                         (perf_counter() - call_started) * 1000)
