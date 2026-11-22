@@ -1,5 +1,14 @@
 # HPML profiling and performance controls
 
+## Release measurements
+
+`timings.csv` records one row per input frame. `detect_call_ms` wraps the complete detector call through returned boxes. `detector_wall_ms` measures the forward call on the host clock. `detector_cuda_ms` uses CUDA events. These clocks overlap. The frame processing clock stops when predictions are ready. Paced latency additionally includes any lag behind the declared frame arrival time. Active-loop FPS includes frame journaling. Offline export, scoring and optional rendering have separate totals. The receipt in `status.json` records `run_dataset_wall_s` from entry through artifact writes and checksum verification, immediately before writing the receipt itself.
+
+GPU energy uses the board's cumulative energy counter when available. Otherwise it integrates timestamped power samples with the trapezoidal rule. The same scored sequence window includes all input frames, including propagated ones. Counters and power samples belong to the selected GPU. The measurement excludes warm-up, scoring, and offline video rendering. Save the raw intervals from `metrics.json` alongside the summary.
+
+For each pair with the same workload and compatible sensors, energy per decision is total GPU joules divided by input frame count. Savings are `100 * (1 - candidate_J_per_frame / full_J_per_frame)`. Negative savings mean higher energy use. An unavailable or insufficient reading has no numerical savings. These measurements cover the GPU board. Flight time requires separate aircraft and propulsion measurements.
+
+
 Our primary dependent variable is *measured resource cost at constrained quality and new-object discovery delay*, not just skipped frame count.
 
 ## System execution stages

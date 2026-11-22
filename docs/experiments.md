@@ -7,6 +7,10 @@
 - **H3 End-to-end cost:** profiling-guided implementation optimization improves wall-clock performance after accounting for CPU predictor/gate overhead.
 - **H4 Egomotion (exploratory):** cheap global camera motion compensation suppresses false triggers without causing extra missed new objects.
 
+## Frozen first comparison
+
+The release config names a 180-frame development window and a sequence-disjoint held-out window. Qualification uses the first 30 development frames and three warm-ups. The first campaign compares full, fixed K=4 and predictive, rotating their order over three paired repetitions on the same device. Report board J/input frame, measured GPU ms/input frame, latency, class-restricted pilot scores, and detector-confirmed discovery of post-start entrants. Each repeat is paired with its own full baseline. One development clip establishes behavior on that clip. Broader research conclusions require additional frozen sequences and hardware measurements.
+
 ## Required methods
 
 `full` (B0), `fixed` (B1, K=2/4/8/16), `frame_diff` (B2), `uncertainty` (B3), `predictive` (P1). A measured optimization to P1 forms P2, only after identifying real overhead/bottleneck. Do not claim P2 as implemented simply by running AMP without a controlled cross-precision comparison.
@@ -15,7 +19,7 @@
 
 1. Establish class mapping and detector quality on a development sequence subset.
 2. Partition by *video sequence*, not random frames. Keep held-out videos untouched during architecture/threshold selection. If val is used for exploratory smoke tests, reserve an independent split (e.g. labeled test-dev) for final evaluations.
-3. Sweep thresholds/intervals on dev clips to approach target detector budgets 25%, 50%, 75%; match **measured GPU ms/frame** for any claim about compute efficiency. The bundled `sweep` is an initial grid only; it does not enforce exact budget matching.
+3. Sweep thresholds/intervals on dev clips to approach target detector budgets 25%, 50%, 75%; match **measured GPU ms/frame** for any claim about compute efficiency. The development `sweep` grids intervals and thresholds. Use `analyze --matched-gpu` on selected runs to enforce a declared tolerance on measured GPU ms/input frame.
 4. Run the frozen policy on held-out sequences; report weighted/unweighted summaries and sequence-cluster uncertainty intervals.
 5. Preserve every object missed entirely. Report event detection within 0,1,3,5 frames and mean/percentile delay *conditional on discovery* separately.
 6. Stratify sequences by quiet, dense, fast pan, newly entering objects, occlusion. Show failure cases, not just successes.

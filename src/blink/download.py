@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+from urllib.request import urlopen
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -13,7 +15,7 @@ from .data import resolve_visdrone_root, sha256
 
 # Drive IDs from https://github.com/VisDrone/VisDrone-Dataset . The independent
 # SHA-256 reference is the archive mirror at the following immutable revision:
-# https://huggingface.co/datasets/AndriiDemk/visDrone_copy/tree/1468f1a
+# https://huggingface.co/datasets/AndriiDemk/visDrone_copy/tree/1468f1aa5d6748ddf27c7514c4e25214ba2d0a50
 VID_IDS = {
     'train': '1NSNapZQHar22OYzQYuXCugA3QlMndzvw',
     'val': '1xuG7Z3IhVfGGKMe3Yj6RnrFHqo_d2a1B',
@@ -54,26 +56,41 @@ def _extract(archive_path: Path, stage: Path, digest: str) -> None:
         'files': files}, sort_keys=True) + '\n')
 
 
-def _acquire_zip(path: Path, stage: Path, split: str, expected: str) -> None:
+def _acquire_zip(path: Path, stage: Path, split: str, expected: str) -> str:
     if path.is_file():
         if sha256(path) == expected:
-            return
+            return 'cached'
         bad = path.with_name(f'{path.name}.invalid-{uuid4().hex[:8]}')
         path.rename(bad)
+    temporary = stage / 'download.zip'
+    source = f'https://drive.google.com/uc?id={VID_IDS[split]}'
     try:
         import gdown
-    except ImportError as exc:
-        raise RuntimeError(f'Place the official archive at {path}, or install the research extra.') from exc
-    temporary = stage / 'download.zip'
-    result = gdown.download(id=VID_IDS[split], output=str(temporary), quiet=False)
-    if not result or not temporary.is_file():
-        raise RuntimeError(f'Download failed. Supply the official archive at {path} and retry.')
+        from gdown.exceptions import FileURLRetrievalError
+        try:
+            result = gdown.download(id=VID_IDS[split], output=str(temporary), quiet=False)
+        except FileURLRetrievalError as exc:
+            raise OSError('Google Drive refused the download') from exc
+        if not result or not temporary.is_file():
+            raise OSError('Empty Google Drive download')
+    except (ImportError, OSError, RuntimeError) as drive_error:
+        # The same ZIP is available by immutable revision when Drive limits
+        # access. Both download paths pass the identical digest check below.
+        source = ('https://huggingface.co/datasets/AndriiDemk/visDrone_copy/resolve/'
+                  f'1468f1aa5d6748ddf27c7514c4e25214ba2d0a50/{path.name}')
+        try:
+            with urlopen(source, timeout=60) as response, temporary.open('wb') as output:
+                shutil.copyfileobj(response, output, length=1024 * 1024)
+        except OSError as exc:
+            raise RuntimeError(f'Download failed via Drive ({drive_error}) and archive mirror ({exc}). '
+                               f'Place the official ZIP at {path} and retry.') from exc
     actual = sha256(temporary)
     if actual != expected:
         bad = path.with_name(f'{path.name}.invalid-{uuid4().hex[:8]}')
         temporary.rename(bad)
         raise ValueError(f'Archive SHA-256 mismatch: {actual}, expected {expected}. Preserved at {bad}')
     os.replace(temporary, path)
+    return source
 
 
 def download(split: str, directory: Path, extract: bool = True) -> dict:
@@ -88,11 +105,23 @@ def download(split: str, directory: Path, extract: bool = True) -> dict:
               'annotation_format': 'VisDrone2019-VID video 10-column labels'}
     # GCP/Linux and the local macOS bench both support this advisory lock. It is
     # released on process exit, including a killed download.
-    import fcntl
     with (directory / f'.{split}.lock').open('a') as lock, TemporaryDirectory(dir=directory) as scratch:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.name == 'nt':
+            import msvcrt
+            import time
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (11, 13):
+                        raise
+                    time.sleep(0.25)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
         stage = Path(scratch)
-        _acquire_zip(path, stage, split, expected)
+        result['retrieved_from'] = _acquire_zip(path, stage, split, expected)
         if extract:
             destination = directory / split
             valid = False

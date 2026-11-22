@@ -1,7 +1,6 @@
 """One CLI for reproducible setup verification, datasets and experiments."""
 from __future__ import annotations
 import argparse
-import csv
 import json
 import platform
 import sys
@@ -34,34 +33,61 @@ def make_parser() -> argparse.ArgumentParser:
     toy.add_argument('--size', type=int, default=200)
     toy.add_argument('--policies', default='full,fixed,frame_diff,uncertainty,predictive')
     toy.add_argument('--video', action='store_true')
+    from .watch import add_watch_parser
+    add_watch_parser(sub)
+    for name, help_text in (
+            ('qualify', 'Qualify the current GPU on the 30-frame VisDrone pilot'),
+            ('compare', 'Run or preview the frozen, repeated comparison')):
+        cmd = sub.add_parser(name, help=help_text)
+        cmd.add_argument('--config', type=Path, default=Path('configs/reference.yaml'))
+        cmd.add_argument('--data', type=Path, default=Path('data/visdrone/val'))
+        cmd.add_argument('--out', type=Path, default=Path('runs') / name)
+        if name == 'compare':
+            cmd.add_argument('--dry-run', action='store_true')
+            cmd.add_argument('--group', choices=['development', 'heldout'], default='development')
+            cmd.add_argument('--qualification', type=Path, help='Qualification receipt from this GPU')
+    verify = sub.add_parser('verify', help='Exercise and verify the offline synthetic release fixture')
+    verify.add_argument('--out', type=Path, default=Path('runs/verification'))
+    for name in ('validate', 'rescore'):
+        cmd = sub.add_parser(name, help='Validate a run bundle' if name == 'validate'
+                             else 'Reproduce quality and discovery scores from saved detections')
+        cmd.add_argument('run_dir', type=Path)
+        if name == 'rescore':
+            cmd.add_argument('--data', type=Path, help='Relocated VisDrone split directory')
     for name in ('run','sweep'):
         cmd = sub.add_parser(name, help='Real-data run' if name == 'run'
                              else 'Policy sweep on real VisDrone images')
+        cmd.add_argument('--config', type=Path, help='Frozen YAML. Defaults to configs/reference.yaml for configured runs')
+        cmd.add_argument('--group', choices=['qualification','development','heldout'], default='development')
         cmd.add_argument('--data', type=Path, default=Path('data/visdrone/val'))
         cmd.add_argument('--out', type=Path, default=Path('runs/real'))
-        cmd.add_argument('--detector', choices=['torchvision','toy'], default='torchvision')
-        cmd.add_argument('--arch', choices=['mobile320','resnet50fpnv2'], default='mobile320')
-        cmd.add_argument('--checkpoint', help='Verified 10-class TorchVision checkpoint path')
-        cmd.add_argument('--device', choices=['auto','cuda','cpu'], default='auto')
-        cmd.add_argument('--precision', choices=['fp32','amp'], default='fp32')
-        cmd.add_argument('--score', type=float, default=0.4)
-        cmd.add_argument('--limit-sequences', type=int, default=1)
-        cmd.add_argument('--limit-frames', type=int, default=30)
-        cmd.add_argument('--warmup', type=int, default=2)
-        cmd.add_argument('--fps', type=float, default=15.)
-        cmd.add_argument('--paced', action='store_true')
-        cmd.add_argument('--video', action='store_true')
-        cmd.add_argument('--camera-compensation', action='store_true')
-        cmd.add_argument('--max-refresh', type=int, default=12)
-        cmd.add_argument('--novelty', type=float, default=0.04)
-        cmd.add_argument('--uncertainty', type=float, default=0.60)
-        cmd.add_argument('--interval', type=int, default=4)
+        cmd.add_argument('--detector', choices=['torchvision','toy'], default=argparse.SUPPRESS)
+        cmd.add_argument('--arch', choices=['mobile320','resnet50fpnv2'], default=argparse.SUPPRESS)
+        cmd.add_argument('--checkpoint', default=argparse.SUPPRESS, help='Verified 10-class TorchVision checkpoint path')
+        cmd.add_argument('--device', choices=['auto','cuda','cpu'], default=argparse.SUPPRESS)
+        cmd.add_argument('--precision', choices=['fp32','amp'], default=argparse.SUPPRESS)
+        cmd.add_argument('--score', type=float, default=argparse.SUPPRESS)
+        cmd.add_argument('--limit-sequences', type=int, default=argparse.SUPPRESS)
+        cmd.add_argument('--limit-frames', type=int, default=argparse.SUPPRESS)
+        cmd.add_argument('--warmup', type=int, default=argparse.SUPPRESS)
+        cmd.add_argument('--fps', type=float, default=argparse.SUPPRESS)
+        cmd.add_argument('--paced', action='store_true', default=argparse.SUPPRESS)
+        cmd.add_argument('--video', action='store_true', default=argparse.SUPPRESS)
+        cmd.add_argument('--camera-compensation', action='store_true', default=argparse.SUPPRESS)
+        cmd.add_argument('--max-refresh', type=int, default=argparse.SUPPRESS)
+        cmd.add_argument('--novelty', type=float, default=argparse.SUPPRESS)
+        cmd.add_argument('--uncertainty', type=float, default=argparse.SUPPRESS)
+        cmd.add_argument('--interval', type=int, default=argparse.SUPPRESS)
         if name == 'run':
             cmd.add_argument('--policy', choices=['full','fixed','frame_diff',
-                                                 'uncertainty','predictive'], default='full')
+                                                 'uncertainty','predictive'], default=argparse.SUPPRESS)
     analyze = sub.add_parser('analyze', help='Aggregate run summaries into a comparison CSV')
     analyze.add_argument('directories', nargs='+', type=Path)
     analyze.add_argument('--out', type=Path, default=Path('runs/comparison.csv'))
+    analyze.add_argument('--matched-gpu', action='store_true',
+                         help='Require measured GPU cost within the declared tolerance')
+    analyze.add_argument('--tolerance', type=float, default=.05,
+                         help='Maximum relative GPU time difference for --matched-gpu')
     prof = sub.add_parser('profile', help='Collect separate PyTorch profiler trace (not benchmark)')
     prof.add_argument('--data', type=Path, default=Path('data/visdrone/val'))
     prof.add_argument('--out', type=Path, default=Path('runs/profiler_trace.json'))
@@ -95,9 +121,8 @@ def _doctor():
                     cuda_compiled_version=torch.version.cuda)
         if torch.cuda.is_available():
             data['gpu_name'] = torch.cuda.get_device_name()
-            data['gpu_qualified'] = True
             data['warning'] = 'GPU detected. Detector/data/evaluation still require validation.'
-    except (ImportError, OSError) as exc:
+    except (ImportError, OSError, RuntimeError) as exc:
         data['torch_status'] = str(exc)
     return data
 
@@ -107,7 +132,8 @@ def _inspect(args):
     from .data import discover_sequences, VISDRONE_CLASSES
     seqs = discover_sequences(args.data, limit_sequences=args.limit_sequences)
     report = verify_dataset(args.data, args.limit_sequences)
-    args.out.mkdir(parents=True, exist_ok=True)
+    from .artifacts import reserve_directory
+    args.out = reserve_directory(args.out)
     # Cover the full selected collection, not only three frames per sequence.
     available = [fr for seq in seqs for fr in seq]
     count = min(max(0, args.preview_count), len(available))
@@ -128,6 +154,7 @@ def _inspect(args):
         if not cv2.imwrite(str(filename), img):
             raise IOError(f'Failed to write annotated preview {filename}')
         previews += 1
+    report['output_directory'] = str(args.out)
     report['previews_written'] = previews
     (args.out / 'dataset_report.json').write_text(json.dumps(report, indent=2)+'\n')
     return report
@@ -137,6 +164,8 @@ def _synthetic(args):
     from .synthetic import generate
     from .runner import run_dataset
     from .detectors import ToyDetector
+    from .artifacts import reserve_directory
+    args.out = reserve_directory(args.out)
     root = generate(args.out / 'toy_data', args.frames, args.size)
     policies = [p.strip() for p in args.policies.split(',') if p.strip()]
     results = {}
@@ -157,81 +186,90 @@ def _synthetic(args):
             'artifacts': str(args.out.resolve())}
 
 
-def _run(args):
+def _run_or_sweep(args):
+    from .artifacts import reserve_directory
+    from .campaign import analyze, detector_from_config
+    from .config import load_config
     from .runner import run_dataset
-    if args.detector == 'toy':
-        print('WARNING: toy detector is an RGB unit-test tool, not an aerial object detector.',
-              file=sys.stderr)
-    detector = _make_detector(args)
-    cfg = Policy(args.policy, args.interval, args.novelty, args.uncertainty,
-                 args.max_refresh, args.camera_compensation)
-    return run_dataset(args.data, args.out / args.policy, detector, cfg,
-                       args.limit_sequences, args.limit_frames,
-                       args.fps, args.paced, args.warmup, args.video)
 
-
-def _sweep(args):
-    from .runner import run_dataset
-    detector = _make_detector(args)
-    configs = [Policy('full'),
-               *[Policy('fixed', interval=k) for k in (2,4,8,16)],
-               *[Policy('frame_diff', novelty_threshold=t,
-                        max_refresh=args.max_refresh,
-                        compensate_camera=args.camera_compensation) for t in (.02, .04, .08)],
-               *[Policy('uncertainty', uncertainty_threshold=t,
-                        max_refresh=args.max_refresh) for t in (.25,.60,1.)],
-               *[Policy('predictive', novelty_threshold=t,
-                        uncertainty_threshold=args.uncertainty,
-                        max_refresh=args.max_refresh,
-                        compensate_camera=args.camera_compensation) for t in (.02,.04,.08)]]
-    results = []
-    for i, cfg in enumerate(configs):
-        path = args.out / f'{i:02d}_{cfg.name}'
-        result = run_dataset(args.data, path, detector, cfg,
-                             args.limit_sequences, args.limit_frames,
-                             args.fps, args.paced, args.warmup, args.video)
-        results.append((path, result))
-    _analyze_paths([x[0] for x in results], args.out / 'comparison.csv')
-    return {'runs': len(results), 'comparison_csv': str(args.out / 'comparison.csv'),
-            'message': 'Match detector-call/GPU-time budgets during scientific analysis. '
-                       'These sweeps are descriptive, not budget-matched proof.'}
-
-
-def _analyze_paths(paths, out):
-    rows = []
-    for directory in paths:
-        p = Path(directory) / 'metrics.json'
-        if not p.exists():
-            raise FileNotFoundError(f'Missing metrics.json: {p}')
-        m = json.loads(p.read_text())
-        rows.append({'run': str(directory), 'policy': m['policy']['name'],
-                     'interval': m['policy']['interval'],
-                     'novelty_threshold': m['policy']['novelty_threshold'],
-                     'uncertainty_threshold': m['policy']['uncertainty_threshold'],
-                     'max_refresh': m['policy']['max_refresh'],
-                     'frames': m['frames'], 'calls_fraction': m['call_fraction'],
-                     'gpu_detector_ms_per_frame': m['gpu_detector_ms_per_frame'],
-                     'cpu_prediction_gate_ms_per_frame': m['cpu_prediction_gate_ms_per_frame'],
-                     'cpu_tracking_gate_ms_per_frame': m['cpu_tracking_gate_ms_per_frame'],
-                     'offline_effective_fps': m['offline_effective_fps'],
-                     'peak_gpu_memory_mb': m['peak_gpu_memory_mb'],
-                     'mean_latency_ms': m['mean_latency_ms'],
-                     'p95_latency_ms': m['p95_latency_ms'],
-                     'gt_precision_pilot': m['quality']['precision'],
-                     'gt_recall_pilot': m['quality']['recall'],
-                     'event_recall_3f': m['quality']['events']['event_recall_3f'],
-                     'never_detected': m['quality']['events']['never_detected'],
-                     'detector_name': m['environment']['detector_name'],
-                     'checkpoint_hash': m['environment']['checkpoint_hash']})
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open('w', newline='') as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    return {'saved': str(out), 'rows': len(rows),
-            'warning': 'Pilot IoU scores are NOT VisDrone official mAP; '
-                       'comparison rows are not automatically matched by compute budget.'}
+    config = load_config(args.config or Path('configs/reference.yaml'))
+    # Explicit historical CLI settings still work for one-off runs. A named
+    # config and a competing override would be ambiguous in a frozen campaign.
+    model_keys = {'detector': 'backend', 'arch': 'architecture', 'device': 'device',
+                  'precision': 'precision', 'score': 'score_threshold', 'checkpoint': 'checkpoint'}
+    run_keys = {'fps': 'fps', 'paced': 'paced', 'warmup': 'warmup'}
+    policy_keys = {'interval': 'interval', 'max_refresh': 'max_refresh',
+                   'novelty': 'novelty_threshold', 'uncertainty': 'uncertainty_threshold',
+                   'camera_compensation': 'compensate_camera'}
+    overrides = [k for k in (*model_keys, *run_keys, *policy_keys, 'limit_frames',
+                              'limit_sequences') if hasattr(args, k)]
+    if args.config and overrides:
+        raise ValueError('Set these options in the named config: ' + ', '.join(overrides))
+    for src, dst in model_keys.items():
+        if hasattr(args, src):
+            config['model'][dst] = getattr(args, src)
+    for src, dst in run_keys.items():
+        if hasattr(args, src):
+            config['run'][dst] = getattr(args, src)
+    policies = config['policies']
+    if args.command == 'run':
+        name = getattr(args, 'policy', 'full')
+        policies = [p for p in policies if p['name'] == name]
+        if not policies:
+            raise ValueError(f'Policy {name!r} is missing from the config')
+    grid = config.get('sweep', {})
+    if args.command == 'sweep' and grid:
+        calibration = []
+        for item in policies:
+            name = item['name']
+            if name == 'fixed':
+                values = [('interval', n) for n in grid['intervals']]
+            elif name in ('frame_diff', 'predictive'):
+                values = [('novelty_threshold', t) for t in grid['novelty_thresholds']]
+            elif name == 'uncertainty':
+                values = [('uncertainty_threshold', t) for t in grid['uncertainty_thresholds']]
+            else:
+                values = []
+            calibration.extend([dict(item, **{key: val}) for key, val in values] or [item.copy()])
+        policies = calibration
+    for policy in policies:
+        for src, dst in policy_keys.items():
+            if hasattr(args, src):
+                policy[dst] = getattr(args, src)
+    manual_prefix = (hasattr(args, 'limit_sequences') or hasattr(args, 'limit_frames')
+                     or (getattr(args, 'detector', None) == 'toy' and not args.config))
+    windows = None if manual_prefix else config['windows'][args.group]
+    # Use the normal detector adapter for the legacy CLI's custom checkpoints.
+    if any(hasattr(args, k) for k in model_keys):
+        model = config['model']
+        detector = _make_detector(argparse.Namespace(
+            detector=model['backend'], device=model['device'], arch=model['architecture'],
+            checkpoint=model.get('checkpoint'), score=model['score_threshold'],
+            precision=model['precision']))
+        model['device'] = detector.device
+        model['evaluated_visdrone_ids'] = list(detector.supported_classes)
+        if model['backend'] == 'toy':
+            model.update(weights='toy', architecture='toy', precision='fp32')
+        elif model.get('checkpoint'):
+            model.update(weights='custom', sha256=detector.checkpoint_hash)
+    else:
+        detector = detector_from_config(config)
+    run = config['run']
+    directory = args.out if args.command == 'run' else reserve_directory(args.out)
+    paths = []
+    for i, policy in enumerate(policies):
+        dirname = policy['name'] if args.command == 'run' else f"{i:02d}_{policy['name']}"
+        result = run_dataset(
+            args.data, directory / dirname, detector, Policy(**policy),
+            limit_sequences=getattr(args, 'limit_sequences', 1 if manual_prefix else 0),
+            limit_frames=getattr(args, 'limit_frames', 30 if manual_prefix else 0),
+            fps=run['fps'], paced=run['paced'], warmup=run['warmup'],
+            save_video=getattr(args, 'video', False), windows=windows,
+            tracker_max_age=run['tracker_max_age'], config=config)
+        if args.command == 'run':
+            return result
+        paths.append(Path(result['run_dir']))
+    return analyze(paths, directory / 'comparison.csv')
 
 
 def _profile(args):
@@ -269,16 +307,40 @@ def main(argv: list[str] | None = None) -> None:
             result = _inspect(args)
         elif args.command == 'synthetic':
             result = _synthetic(args)
-        elif args.command == 'run':
-            result = _run(args)
-        elif args.command == 'sweep':
-            result = _sweep(args)
+        elif args.command in ('run', 'sweep'):
+            result = _run_or_sweep(args)
+        elif args.command == 'verify':
+            from .campaign import verify
+            result = verify(args.out)
+        elif args.command in ('compare', 'qualify'):
+            from .campaign import compare, qualify
+            from .config import load_config
+            config = load_config(args.config)
+            if args.command == 'qualify':
+                result = qualify(config, args.data, args.out)
+            else:
+                result = compare(config, args.data, args.out, dry_run=args.dry_run,
+                                 group=args.group, qualification=args.qualification)
+        elif args.command == 'validate':
+            from .artifacts import validate_bundle
+            metrics = validate_bundle(args.run_dir)
+            result = {'run_id': metrics['run_id'], 'frames': metrics['frames'], 'status': 'complete'}
+        elif args.command == 'rescore':
+            from .rescore import rescore_run
+            result = rescore_run(args.run_dir, args.data)
+            if not result['matches_saved_quality']:
+                raise ValueError('Recomputed scores disagree with the saved run')
+        elif args.command == 'watch':
+            from .watch import run_watch
+            result = run_watch(args)
         elif args.command == 'analyze':
-            result = _analyze_paths(args.directories, args.out)
+            from .campaign import analyze
+            result = analyze(args.directories, args.out, matched_gpu=args.matched_gpu,
+                             tolerance=args.tolerance)
         elif args.command == 'profile':
             result = _profile(args)
         else:
             parser.error(f'Unknown action {args.command}')
         _json(result)
-    except (RuntimeError, FileNotFoundError, ValueError, ImportError) as exc:
+    except (RuntimeError, OSError, ValueError, ImportError) as exc:
         parser.exit(2, f'blink: {type(exc).__name__}: {exc}\n')

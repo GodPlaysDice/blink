@@ -1,9 +1,10 @@
-name: CPU correctness & synthetic integration
+name: Benchmark release checks
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
 jobs:
   tests:
     runs-on: ubuntu-latest
@@ -14,13 +15,45 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install package and tests
-        run: python -m pip install -e '.[test]'
-      - name: Run unit and integration tests
-        run: python -m pytest -q
-      - name: Run end-to-end synthetic smoke test
+          cache-dependency-path: |
+            pyproject.toml
+            requirements/*.txt
+      - name: Install the pinned CPU build and run regression tests
+        env:
+          BLINK_TEST_BROWSER: /usr/bin/google-chrome
+        run: bash scripts/setup.sh cpu
+      - name: Verify and replay the complete release fixture
         run: |
-          blink synthetic --out runs/ci_synthetic --frames 14 --size 160 --policies full,fixed,frame_diff,uncertainty,predictive
-          blink doctor --json > runs/ci_doctor.json
-          python -c "import json; s=json.load(open('runs/ci_synthetic/summary.json')); assert len(s['policies'])==5; assert all(v['frames']==14 for v in s['policies'].values())"
+          make verify
+          bundle=runs/verification/campaign/repeat-01/full
+          .venv/bin/blink validate "$bundle"
+          .venv/bin/blink rescore "$bundle"
+          .venv/bin/blink watch "$bundle" --once --at 7
+      - name: Preview the GCP comparison
+        run: |
+          .venv/bin/blink compare --config configs/reference.yaml --dry-run > runs/plan.json
+          python - <<'PY'
+          import json
+          plan = json.load(open('runs/plan.json'))
+          assert plan['frames_per_run'] == 180 and plan['runs'] == 9, plan
+          assert len({tuple(block['order']) for block in plan['schedule']}) == 3
+          PY
+
+  gpu-dependency-resolution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Resolve the target CUDA wheels on Linux
+        run: |
+          python -m pip install 'pip==25.2'
+          python -m pip install --dry-run --ignore-installed --only-binary=:all: --report /tmp/blink-gpu-lock.json -r requirements/gpu.txt
+          python - <<'PY'
+          import json
+          plan = {p['metadata']['name'].lower(): p['metadata']['version']
+                  for p in json.load(open('/tmp/blink-gpu-lock.json'))['install']}
+          assert plan['torch'] == '2.8.0+cu128' and plan['torchvision'] == '0.23.0+cu128'
+          PY

@@ -11,73 +11,39 @@ Each video frame follows one of two paths: **run the neural detector**, or **pro
 
 This is a **systems experiment**: the main question is whether compute saved exceeds the cost of tracking and scheduling. We measure actual GPU time, CPU overhead, detection quality, new-object discovery delay, and end-to-end latency. Our main dataset is **VisDrone2019-VID**.
 
-## 1. Get a working run in five minutes
-
-This first check works without an NVIDIA GPU. It installs the small CPU test environment and runs the pipeline on generated video frames.
+## Verify the benchmark locally
 
 ```bash
-git clone https://github.com/GodPlaysDice/blink.git
-cd blink
-bash scripts/quickstart.sh
+make verify
+make plan
 ```
 
-**Success looks like:** the script exits without errors and writes `runs/synthetic/summary.json`. It exercises **five scheduling policies**, produces per-frame traces, and checks that the pipeline runs end to end. You can inspect the results at `runs/synthetic/<policy>/`.
+From a clean checkout, this installs the CPU environment, runs the tests, and exercises all five policies on generated frames. Each run is validated and rescored. The plan prints the named clips, model, and order of the first nine development runs. Synthetic output establishes software correctness. Measured VisDrone results require a qualified GPU.
 
-To generate annotated videos from the test sequence:
+## Run on Google Cloud or another Linux NVIDIA host
 
 ```bash
-.venv/bin/blink synthetic --out runs/synthetic_visual --video
+make setup-gpu
+make download-val
+make qualify
+.venv/bin/blink compare --config configs/reference.yaml --qualification runs/qualify
 ```
 
-**Important:** synthetic runs are functional checks, **not** VisDrone results or evidence of GPU performance.
+Use the qualification directory printed on your machine. Qualification executes the real detector for three warm-ups and 30 scored frames. The development comparison measures full detection, fixed every fourth frame, and predictive scheduling on the same 180 frames over three repetitions. The five-class pilot uses pretrained TorchVision weights. Keep the run bundle and its commit ID with every reported result.
 
-## 2. Run the first real-data GPU experiment
-
-**Required:** Linux, an NVIDIA GPU with a compatible driver, Python 3.10–3.13, an internet connection, and enough free disk space. VisDrone validation alone is about **1.49 GB compressed**; extraction, checkpoints, and logs take additional space.
+## Watch, replay, and rescore
 
 ```bash
-bash scripts/setup.sh gpu
-.venv/bin/blink download --split val
-.venv/bin/blink inspect --data data/visdrone/val --preview-count 20
-bash scripts/real_gpu_first_run.sh
+.venv/bin/blink watch RUN_DIRECTORY
+.venv/bin/blink validate RUN_DIRECTORY
+.venv/bin/blink rescore RUN_DIRECTORY --data data/visdrone/val
 ```
 
-These commands install the research environment, verify CUDA and run the tests, download the official VID validation split, draw ground-truth boxes on 20 frames, then run a 30-frame full-detector GPU pilot.
+The live viewer displays the video frame, fresh and propagated boxes, decision reason, latency, detector-call rate, and available power. Forward port 8765 over SSH to view a remote run. Rendering is separate from inference. The same trace supports replay after completion.
 
-**Check these outputs:**
+See the [reproduction guide](docs/reproduction.md) for the exact commands and the [experiment configuration](configs/reference.yaml) for the named windows and policy settings.
 
-- `runs/inspection/` — annotated dataset frames and validation report
-- `runs/first_gpu/full/metrics.json` — pilot accuracy, invocation count and runtime summary
-- `runs/first_gpu/full/timings.csv` — per-frame CPU/GPU stage timings
-- `runs/first_gpu/full/manifest.json` — hardware, software, checkpoint and Git revision
-
-The download can encounter Google Drive quota restrictions. If so, use the official links and extraction instructions in [docs/data.md](docs/data.md). If CUDA setup fails, use the [official PyTorch installation selector](https://pytorch.org/get-started/locally/) and rerun the setup checks.
-
-**Do not confuse this first GPU pilot with the final benchmark.** It uses a COCO-pretrained TorchVision model and evaluates only five overlapping VisDrone categories: bicycle, car, truck, bus, and motor. The project's ten-class VisDrone model and official benchmark evaluation still need validation; see [docs/model_validity.md](docs/model_validity.md).
-
-## 3. Run comparisons and generate visuals
-
-After the GPU pilot succeeds:
-
-```bash
-# Predictive policy, one sequence / 60 frames
-.venv/bin/blink run --data data/visdrone/val --device cuda \
-  --policy predictive --limit-sequences 1 --limit-frames 60
-
-# Sweep full, fixed, frame-difference, uncertainty and predictive variants
-.venv/bin/blink sweep --data data/visdrone/val --device cuda \
-  --limit-sequences 1 --limit-frames 80 --out runs/sweep
-
-# Save an annotated output video during timestamp-paced replay
-.venv/bin/blink run --data data/visdrone/val --device cuda \
-  --policy predictive --paced --fps 15 --video
-```
-
-The `--video` flag writes an annotated MP4 into that run's output directory. Fresh detector boxes and propagated boxes use different colors; the overlay also shows the trigger decision.
-
-A sweep **does not automatically make a matched-compute comparison**. Compare configurations at similar **measured GPU milliseconds per input frame** and use sequence-disjoint development and evaluation data. The exact research protocol is in [docs/experiments.md](docs/experiments.md).
-
-## 4. What is implemented today
+## What is implemented
 
 | Area | Available now |
 | --- | --- |
@@ -87,13 +53,13 @@ A sweep **does not automatically make a matched-compute comparison**. Compare co
 | Scheduling | **B0:** full; **B1:** fixed interval; **B2:** frame difference; **B3:** uncertainty; **P1:** combined predictive trigger |
 | Camera motion | Optional affine-motion compensation for novelty measurement |
 | Evaluation | Pilot IoU-based precision/recall/F1, object identity discovery delay, never-detected events |
-| Profiling | Stage-level CPU timing, CUDA detector timing, GPU memory and trace capture |
-| Outputs | Prediction files, per-frame traces, metrics, manifests and optional annotated videos |
+| Profiling | Whole detector and dataset wall time, per-stage CPU/CUDA timing, GPU memory, measured board energy where supported, and profiler traces |
+| Outputs | Incremental frame records, timing CSV, pilot scores, input/weight fingerprints, GPU energy samples, completion receipts, live viewing and optional annotated videos |
 | Quality checks | Unit/integration tests and GitHub Actions CPU synthetic CI |
 
 **Not yet complete:** real-GPU/VisDrone validation; a vetted ten-class detector checkpoint; official VisDrone AP/mAP scoring; compute-matched final results; and **P2**, the profiling-justified optimization. No robotics simulator is integrated. These are research tasks, not completed findings.
 
-## 5. Where things live
+## Repository layout
 
 ```text
 src/blink/data.py         # Video and annotation loading
@@ -113,10 +79,6 @@ runs/                    # Experiment results (not committed)
 
 Each run writes `metrics.json`, `timings.csv`, `frames.jsonl`, `manifest.json` and VisDrone-format prediction text files. Videos appear if requested. The standard scoring toolkit is still required before making **official** benchmark claims.
 
-## 6. What to work on next
+## Experiment ownership
 
-Start with [Issue #1 — NVIDIA environment](https://github.com/GodPlaysDice/blink/issues/1), then [Issue #2 — VisDrone data validation](https://github.com/GodPlaysDice/blink/issues/2). The remaining tasks are in [GitHub Issues](https://github.com/GodPlaysDice/blink/issues). Our shared Drive holds the master research roadmap and literature.
-
-Further references: [data](docs/data.md) · [experimental protocol](docs/experiments.md) · [detector validity](docs/model_validity.md) · [performance measurement](docs/performance.md) · [reproduction](docs/reproduction.md) · [papers and simulators](docs/resources.md).
-
-**Working rule:** measure first, keep test sequences separate from tuning sequences, preserve missed-object events, and do not equate fewer detector calls with an end-to-end speedup. Commit code and small configs; keep raw datasets, weights, long profiler traces and large videos outside Git.
+Bo owns the benchmark, cloud qualification, experiments, and release decisions. Alex can reproduce selected runs on his own GCP account. The [open issues](https://github.com/GodPlaysDice/blink/issues) track outstanding real-data evidence. The [research protocol](docs/experiments.md) defines the five-class pilot, matched-compute analysis, and later profiler-guided optimization.

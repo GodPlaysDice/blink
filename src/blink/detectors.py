@@ -49,6 +49,23 @@ class ToyDetector:
         return candidates, DetectorTiming(detector_wall_ms=elapsed, detect_call_ms=elapsed)
 
 
+def _builtin_weight_digest(torch, weights) -> str:
+    filename = Path(urlparse(weights.url).path).name
+    weight_path = Path(torch.hub.get_dir()) / 'checkpoints' / filename
+    # Verify previously cached weights too. TorchVision only checks the
+    # published digest prefix while downloading a new file.
+    prefix = Path(filename).stem.rsplit('-', 1)[-1]
+    if not 8 <= len(prefix) <= 64 or any(c not in '0123456789abcdef' for c in prefix):
+        raise ValueError(f'The selected weights have no published hash in {filename}')
+    if not weight_path.is_file():
+        torch.hub.load_state_dict_from_url(weights.url, check_hash=True,
+                                       map_location='cpu', weights_only=True)
+    digest = sha256(weight_path)
+    if not digest.startswith(prefix):
+        raise ValueError(f'Weight file failed SHA-256 verification: {weight_path}')
+    return digest
+
+
 class TorchvisionDetector:
     """TorchVision COCO pilot or explicit VisDrone 10-class matching checkpoint.
 
@@ -59,7 +76,6 @@ class TorchvisionDetector:
                  checkpoint: str | None = None, score_threshold: float = 0.40,
                  precision: str = 'fp32'):
         import torch
-        import torchvision
         self.torch = torch
         self.device = ('cuda' if torch.cuda.is_available() else 'cpu') if device == 'auto' else device
         if self.device == 'cuda' and not torch.cuda.is_available():
@@ -83,19 +99,7 @@ class TorchvisionDetector:
             raise ValueError('architecture must be mobile320 or resnet50fpnv2')
         if checkpoint is None:
             weights = W.COCO_V1
-            filename = Path(urlparse(weights.url).path).name
-            weight_path = Path(torch.hub.get_dir()) / 'checkpoints' / filename
-            # Verify previously cached weights too. TorchVision only checks the
-            # published digest prefix while downloading a new file.
-            prefix = Path(filename).stem.rsplit('-', 1)[-1]
-            if not 8 <= len(prefix) <= 64 or any(c not in '0123456789abcdef' for c in prefix):
-                raise ValueError(f'The selected weights have no published hash in {filename}')
-            if not weight_path.is_file():
-                torch.hub.load_state_dict_from_url(weights.url, check_hash=True,
-                                                   map_location='cpu', weights_only=True)
-            self.checkpoint_hash = sha256(weight_path)
-            if not self.checkpoint_hash.startswith(prefix):
-                raise ValueError(f'Weight file failed SHA-256 verification: {weight_path}')
+            self.checkpoint_hash = _builtin_weight_digest(torch, weights)
             self.model = builder(weights=weights, progress=True)
             self.weights_description = f'{weights.name}: COCO; 5-class restricted pilot'
             self.supported_classes = COCO_PILOT_CLASSES

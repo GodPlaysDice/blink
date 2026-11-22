@@ -1,38 +1,50 @@
-# Reproduction & artifact contract
+# Reproduce a Blink run
 
-## Minimal validation
+Run these commands from the repository root. The same checkout works on either team's GCP account. The experiment configuration contains no account or VM identifiers.
 
-```bash
-bash scripts/quickstart.sh
-.venv/bin/python -m pytest -q
-```
-
-## GPU research, once NVIDIA hardware is ready
+## Verify the software
 
 ```bash
-bash scripts/setup.sh gpu
-.venv/bin/blink download --split val
-.venv/bin/blink inspect --data data/visdrone/val --preview-count 20
-.venv/bin/blink run --data data/visdrone/val --device cuda --arch mobile320 --policy full \
-  --out runs/baseline --limit-sequences 1 --limit-frames 30
-.venv/bin/blink run --data data/visdrone/val --device cuda --arch mobile320 --policy predictive \
-  --out runs/adaptive --limit-sequences 1 --limit-frames 30
-.venv/bin/blink analyze runs/baseline/full runs/adaptive/predictive --out runs/compare.csv
+make verify
+make plan
 ```
 
-For full videos replace `--limit-sequences 1 --limit-frames 30` with `--limit-sequences 0 --limit-frames 0` and check available compute time. Pacing option `--paced --fps 15` is separate from offline throughput.
+The first command builds the CPU environment on a fresh checkout and runs the five-policy synthetic fixture. The setup also runs the regression tests. To run those again, use `make test`. The plan command prints the model, exact development frames, policy settings and repeat order without accessing a GPU or starting inference.
 
-## Run artifact
+## Qualify a Linux NVIDIA machine
 
-Always keep all of `timings.csv`, `frames.jsonl`, `metrics.json`, `manifest.json`, `predictions_visdrone/*.txt`, source ZIP checksums and a `pip freeze --all` snapshot on compute storage. `manifest.json` captures system versions, detector checksum and Git SHA when Git is available. Each report figure should link to the **specific** run directory and code revision. Save run environment once per experiment:
+Check out the release commit and install the pinned research environment. With the default configuration, this sequence downloads the official VisDrone2019-VID validation archive, verifies its digest, and runs three warm-ups followed by 30 scored frames.
 
 ```bash
-.venv/bin/python -m pip freeze --all > runs/pip-freeze.txt
-nvidia-smi > runs/nvidia-smi.txt
+make setup-gpu
+make download-val
+make qualify
 ```
 
-No measured claims from toy detector, COCO 5-class pilot should be passed off as official VisDrone. MATLAB evaluator official quality figures remain an explicit follow-up until validated.
+Keep the qualification run directory printed by the last command. Its report records the actual TorchVision CUDA calls, the GPU identity, driver, energy availability, and input fingerprint. A machine lacking usable board telemetry can still return timing and quality. A GPU energy comparison requires a measured, comparable reading from both paired runs.
 
-## GPU-only dependencies
+## Run the first comparison
 
-If Python wheels, TorchVision and CUDA driver are incompatible, follow https://pytorch.org/get-started/locally/. Keep an experiment-specific snapshot; initial dependencies are bounded rather than platform-specific fully locked, so reported experiments must include resolved wheel versions. Dataset sources are on the official VisDrone site; Google Drive quota may require manual archive retrieval.
+```bash
+.venv/bin/blink compare --config configs/reference.yaml --dry-run
+.venv/bin/blink compare --config configs/reference.yaml --qualification runs/qualify
+```
+
+If qualification produced a different path, pass that path. Omitting `--qualification` lets the command qualify the GPU first. The reference comparison runs full detection, fixed every four frames, and predictive dispatch for three rotated repeats. The development window is frames 1 through 180 of `uav0000137_00458_v`. Inspect `plan.json`, `campaign.json`, and `comparison.csv` in the printed campaign directory. Preserve the directory and tag or record the Git commit alongside it. The registered held-out window is on a separate sequence. Use `--group heldout` only with settings already selected on development data.
+
+The `sweep` command evaluates the development calibration grid. For an equal-compute claim, compare the **selected** fixed and predictive run directories with `blink analyze FIXED_RUN PREDICTIVE_RUN --matched-gpu --tolerance 0.05`. The ordinary three-policy comparison reports measured costs and quality differences.
+
+## Watch and independently check a run
+
+In another terminal on the VM, run these commands with the path to one policy's run directory. To open the visual monitor on your laptop, forward port 8765 through your usual SSH or GCP IAP connection, then open `http://127.0.0.1:8765`.
+
+```bash
+.venv/bin/blink watch RUN_DIRECTORY
+.venv/bin/blink watch RUN_DIRECTORY --once --at 7
+.venv/bin/blink validate RUN_DIRECTORY
+.venv/bin/blink rescore RUN_DIRECTORY --data data/visdrone/val
+```
+
+The viewer reads the incremental trace and source frames. It can be closed and reopened during a run. The slider replays earlier frames. On another machine, pass `--data` to locate the same images. The validator checks completion, artifact hashes, frame IDs and detector-call counts. Rescoring reads saved predictions and independently verifies the inputs and scores. A retry uses a new directory. Incomplete runs remain available for inspection and are excluded from analysis.
+
+Raw datasets, weights, and measurement bundles belong on experiment storage. Git contains their configuration, source identifiers, checks, and measurement code. For metric definitions, see [pilot scoring](pilot_scoring.md) and [performance](performance.md).

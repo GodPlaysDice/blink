@@ -142,3 +142,21 @@ def test_concurrent_reservations_get_independent_directories(tmp_path):
     assert requested in names
     assert len(set(names)) == len(names)
     assert all(path.is_dir() for path in names)
+
+
+def test_preexisting_default_weights_are_verified_before_loading(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+    from blink.detectors import _builtin_weight_digest
+
+    expected = hashlib.sha256(b'original weights').hexdigest()
+    name = f'pilot-{expected[:8]}.pth'
+    target = tmp_path / 'checkpoints' / name
+    target.parent.mkdir()
+    target.write_bytes(b'original weights')
+    torch = SimpleNamespace(hub=SimpleNamespace(get_dir=lambda: str(tmp_path)))
+    weights = SimpleNamespace(url=f'https://download.pytorch.org/models/{name}')
+    assert _builtin_weight_digest(torch, weights) == expected
+    target.write_bytes(b'changed weights')
+    with pytest.raises(ValueError, match='SHA-256'):
+        _builtin_weight_digest(torch, weights)

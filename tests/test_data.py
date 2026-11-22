@@ -86,3 +86,25 @@ def test_verified_extraction_recovers_and_rejects_substitution(tmp_path, monkeyp
     repaired = downloads.download('val', tmp_path)
     assert Path(repaired['previous_extraction']).is_dir()
     assert input_fingerprint(root, discover_sequences(root)) == baseline
+
+
+def test_bad_cached_download_is_preserved_and_retried(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import sys
+    import zipfile
+    from blink import download as downloads
+
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, 'w') as archive:
+        archive.writestr('sample', b'reference')
+    good = content.getvalue()
+    path = tmp_path / 'VisDrone2019-VID-val.zip'
+    path.write_bytes(b'broken transfer')
+    monkeypatch.setitem(sys.modules, 'gdown', None)
+    monkeypatch.setattr(downloads, 'urlopen', lambda *args, **kwargs: io.BytesIO(good))
+    monkeypatch.setitem(downloads.ARCHIVE_SHA256, 'val', hashlib.sha256(good).hexdigest())
+    record = downloads.download('val', tmp_path, extract=False)
+    assert record['retrieved_from'].startswith('https://huggingface.co/')
+    assert path.read_bytes() == good
+    assert next(tmp_path.glob('*.invalid-*')).read_bytes() == b'broken transfer'

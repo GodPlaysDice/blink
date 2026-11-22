@@ -1,20 +1,29 @@
-.PHONY: setup-cpu setup-gpu doctor test smoke download-val inspect run sweep
+.PHONY: setup-cpu setup-gpu doctor test smoke verify qualify plan compare download-val inspect run sweep
+BLINK = .venv/bin/blink
+CONFIG ?= configs/reference.yaml
+DATA ?= data/visdrone/val
+
 setup-cpu:
 	bash scripts/setup.sh cpu
 setup-gpu:
 	bash scripts/setup.sh gpu
 doctor:
-	.venv/bin/blink doctor
+	$(BLINK) doctor
 test:
 	.venv/bin/python -m pytest -q
-smoke:
+verify:
 	bash scripts/quickstart.sh
+smoke: verify
+qualify:
+	$(BLINK) qualify --config "$(CONFIG)" --data "$(DATA)"
+plan:
+	$(BLINK) compare --config "$(CONFIG)" --dry-run
+compare:
+	$(BLINK) compare --config "$(CONFIG)" --data "$(DATA)"
 download-val:
-	.venv/bin/blink download --split val
+	$(BLINK) download --split val
 inspect:
-	.venv/bin/blink inspect --data data/visdrone/val
-run:
-	bash scripts/real_gpu_first_run.sh
+	$(BLINK) inspect --data "$(DATA)"
+run: qualify
 sweep:
-	.venv/bin/blink sweep --data data/visdrone/val --out runs/sweep \
-		--device cuda --limit-sequences 1 --limit-frames 80
+	$(BLINK) sweep --config "$(CONFIG)" --data "$(DATA)" --out runs/sweep
