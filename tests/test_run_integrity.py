@@ -112,6 +112,83 @@ def test_source_window_keeps_ids_and_local_clock(tmp_path):
     assert (data / rows[0]['frame_path']).is_file()
 
 
+def test_changed_dataset_cannot_produce_a_complete_receipt(tmp_path):
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    annotation = next((data / 'annotations').glob('*.txt'))
+
+    class EditingDetector(ToyDetector):
+        def detect(self, image):
+            with annotation.open('a') as stream:
+                stream.write('\n')
+            return super().detect(image)
+
+    out = tmp_path / 'run'
+    with pytest.raises(ValueError, match='Input changed'):
+        run_dataset(data, out, EditingDetector(), Policy('full'), warmup=0)
+    assert _status(out)['status'] == 'failed'
+    with pytest.raises(ValueError, match='Incomplete'):
+        validate_bundle(out)
+
+
+def test_runner_rejects_shape_change_before_processing_new_frame(tmp_path):
+    import cv2
+
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    sequence = next((data / 'sequences').iterdir())
+    second = sorted(sequence.glob('*'))[1]
+    image = cv2.imread(str(second))
+    assert cv2.imwrite(str(second), image[:-1])
+    out = tmp_path / 'run'
+    with pytest.raises(ValueError, match=rf'Frame dimensions changed in {sequence.name} at frame 2'):
+        run_dataset(data, out, ToyDetector(), Policy('predictive'), warmup=0)
+    assert _status(out)['status'] == 'failed'
+    assert len((out / 'frames.jsonl').read_text().splitlines()) == 1
+
+
+def test_video_preserves_odd_source_frame_dimensions(tmp_path):
+    import cv2
+
+    data = generate(tmp_path / 'data', frames=8, size=97)
+    out = tmp_path / 'run'
+    run_dataset(data, out, ToyDetector(), Policy('full'), limit_frames=2, warmup=0, save_video=True)
+    video = cv2.VideoCapture(str(next(out.glob('*.mp4'))))
+    try:
+        for _ in range(2):
+            ok, frame = video.read()
+            assert ok and frame.shape[:2] == (98, 98)
+        assert not video.read()[0]
+    finally:
+        video.release()
+
+
+def test_validator_checks_shared_frame_fields_and_measured_phase_durations(tmp_path):
+    from blink.data import sha256
+
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    out = tmp_path / 'run'
+    run_dataset(data, out, ToyDetector(), Policy('full'), limit_frames=2, warmup=0)
+    receipt = _status(out)
+    trace = out / 'frames.jsonl'
+    original = trace.read_bytes()
+    records = [json.loads(line) for line in original.splitlines()]
+    records[0]['timing']['latency_ms'] += 1
+    trace.write_text(''.join(json.dumps(record) + '\n' for record in records))
+    receipt['files_sha256'][trace.name] = sha256(trace)
+    (out / 'status.json').write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match='Frame records disagree'):
+        validate_bundle(out)
+    trace.write_bytes(original)
+    receipt['files_sha256'][trace.name] = sha256(trace)
+    metrics_path = out / 'metrics.json'
+    metrics = json.loads(metrics_path.read_text())
+    metrics['scoring_wall_s'] = -1
+    metrics_path.write_text(json.dumps(metrics))
+    receipt['files_sha256'][metrics_path.name] = sha256(metrics_path)
+    (out / 'status.json').write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match='Invalid duration'):
+        validate_bundle(out)
+
+
 def test_reset_memory_even_when_warmup_disabled(tmp_path):
     class Detector(ToyDetector):
         peak_memory_bytes = 321

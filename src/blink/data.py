@@ -2,8 +2,10 @@
 from __future__ import annotations
 import hashlib
 import json
+import math
 import re
 from collections import defaultdict
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import cv2
 from .types import Annotation, Box, Detection, Frame
@@ -17,6 +19,17 @@ COCO_TO_VISDRONE = {2: 3, 3: 4, 4: 10, 6: 9, 8: 6}
 COCO_PILOT_CLASSES = tuple(sorted(set(COCO_TO_VISDRONE.values())))
 
 
+def _annotation_int(field: str) -> int:
+    # Accept exact integral decimal exports without rounding IDs through float.
+    try:
+        return int(field)
+    except ValueError:
+        value = Decimal(field)
+        if not value.is_finite() or value != value.to_integral_value():
+            raise ValueError('expected a finite integer') from None
+        return int(value)
+
+
 def parse_annotation_file(path: Path) -> dict[int, tuple[Annotation, ...]]:
     frames: dict[int, list[Annotation]] = defaultdict(list)
     with Path(path).open(encoding='utf-8-sig') as handle:
@@ -27,17 +40,22 @@ def parse_annotation_file(path: Path) -> dict[int, tuple[Annotation, ...]]:
             if len(fields) != 10:
                 raise ValueError(f'{path}:{n}: expected 10 VID annotation columns, got {len(fields)}')
             try:
-                frame_idx, target, x, y, w, h, score, label, trunc, occ = (
-                    int(float(v)) for v in fields)
-            except ValueError as exc:
-                raise ValueError(f'{path}:{n}: non-numeric annotation') from exc
+                frame_idx, target = map(_annotation_int, fields[:2])
+                x, y, w, h = map(float, fields[2:6])
+                score, label, trunc, occ = map(_annotation_int, fields[6:])
+            except (InvalidOperation, ValueError) as exc:
+                raise ValueError(f'{path}:{n}: invalid annotation number') from exc
+            if not all(map(math.isfinite, (x, y, w, h, x + w, y + h))):
+                raise ValueError(f'{path}:{n}: non-finite bounding box')
             if frame_idx < 1:
                 raise ValueError(f'{path}:{n}: frame indices must be 1-based')
-            if label not in (*range(12),):
+            if score not in (0, 1):
+                raise ValueError(f'{path}:{n}: ground-truth score must be 0 or 1')
+            if label not in range(12):
                 raise ValueError(f'{path}:{n}: unknown VisDrone category {label}')
             if w <= 0 or h <= 0:
                 continue  # no usable area; ignore regions can sometimes be empty
-            box = Box(float(x), float(y), float(x + w), float(y + h))
+            box = Box(x, y, x + w, y + h)
             frames[frame_idx].append(Annotation(frame_idx, target,
                 Detection(box, label, float(score), target), score, trunc, occ))
     return {i: tuple(items) for i, items in frames.items()}
@@ -50,6 +68,7 @@ def resolve_visdrone_root(root: str | Path) -> Path:
     if not path.exists():
         raise FileNotFoundError(f'{path} does not exist. Use `blink download --split val` first.')
     matches = [p for p in path.glob('**/sequences') if p.is_dir()
+               and '__MACOSX' not in p.relative_to(path).parts
                and (p.parent / 'annotations').is_dir()]
     if len(matches) != 1:
         raise ValueError(f'Expected one VisDrone VID sequences/annotations pair under {path}; '
@@ -57,28 +76,45 @@ def resolve_visdrone_root(root: str | Path) -> Path:
     return matches[0].parent
 
 
+def _sequence_name(name: str) -> str:
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
+        raise ValueError(f'Invalid sequence name {name!r}')
+    return name
+
+
 def validate_window(window: dict) -> tuple[str, int, int]:
     if not isinstance(window, dict) or set(window) != {'sequence', 'start', 'end'}:
         raise ValueError('Each window requires sequence, start and end')
-    name = window['sequence']
-    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
-        raise ValueError(f'Invalid sequence name {name!r}')
+    name = _sequence_name(window['sequence'])
     start, end = window['start'], window['end']
     if type(start) is not int or type(end) is not int or not 1 <= start <= end:
         raise ValueError(f'Invalid inclusive frame window for {name}: {start}..{end}')
     return name, start, end
 
 
+def index_sequence_images(directory: Path) -> dict[int, Path]:
+    images = sorted(p for p in directory.iterdir()
+                    if p.is_file() and p.suffix.lower() in {'.jpg', '.jpeg', '.png'})
+    indexed = {}
+    for pos, path in enumerate(images, 1):
+        suffix = re.search(r'(\d+)$', path.stem)
+        index = int(suffix.group()) if suffix else pos
+        if index in indexed or index < 1:
+            raise ValueError(f'Duplicate or nonpositive source frame ID {index} in {directory}')
+        indexed[index] = path
+    return indexed
+
+
 def discover_sequences(root: Path, limit_sequences: int = 0, limit_frames: int = 0,
                        *, windows: list[dict] | None = None) -> list[list[Frame]]:
     root = resolve_visdrone_root(root)
-    if limit_sequences < 0 or limit_frames < 0:
-        raise ValueError('Sequence and frame limits must be nonnegative')
+    if any(type(value) is not int or value < 0 for value in (limit_sequences, limit_frames)):
+        raise ValueError('Sequence and frame limits must be nonnegative integers')
     if windows is None:
         subdirs = sorted(p for p in (root / 'sequences').iterdir() if p.is_dir())
         if limit_sequences:
             subdirs = subdirs[:limit_sequences]
-        selection = [(p.name, 1, None) for p in subdirs]
+        selection = [(_sequence_name(p.name), 1, None) for p in subdirs]
     else:
         if limit_sequences or limit_frames:
             raise ValueError('A named window cannot be combined with a prefix limit')
@@ -91,20 +127,16 @@ def discover_sequences(root: Path, limit_sequences: int = 0, limit_frames: int =
     sequences = []
     for name, start, end in selection:
         directory = root / 'sequences' / name
-        images = sorted(p for p in directory.iterdir()
-                        if p.is_file() and p.suffix.lower() in {'.jpg', '.jpeg', '.png'})
-        if not images:
+        indexed = index_sequence_images(directory)
+        if not indexed:
             raise ValueError(f'No frames in {directory}')
-        indexed = {}
-        for pos, path in enumerate(images, 1):
-            suffix = re.search(r'(\d+)$', path.stem)
-            index = int(suffix.group()) if suffix else pos
-            if index in indexed or index < 1:
-                raise ValueError(f'Duplicate or nonpositive source frame ID {index} in {directory}')
-            indexed[index] = path
-        if end is None:
-            end = min(limit_frames, max(indexed)) if limit_frames else max(indexed)
         annotations = parse_annotation_file(root / 'annotations' / f'{name}.txt')
+        if end is None:
+            if not limit_frames:
+                missing = annotations.keys() - indexed.keys()
+                if missing:
+                    raise ValueError(f'Annotation references missing source frame {min(missing)} in {directory}')
+            end = min(limit_frames, max(indexed)) if limit_frames else max(indexed)
         frames = []
         for index in range(start, end + 1):
             if index not in indexed:
@@ -132,7 +164,12 @@ def input_fingerprint(root: Path, sequences: list[list[Frame]]) -> str:
     """Hash names, order, annotation bytes and selected images independently of mount path."""
     root = resolve_visdrone_root(root)
     receipt_file = root / '.blink-extraction.json'
-    receipt = json.loads(receipt_file.read_text())['files'] if receipt_file.is_file() else None
+    receipt = None
+    if receipt_file.is_file():
+        record = json.loads(receipt_file.read_text())
+        if not isinstance(record, dict) or not isinstance(record.get('files'), dict):
+            raise ValueError(f'Invalid extraction receipt: {receipt_file}')
+        receipt = record['files']
     digest = hashlib.sha256()
     for frames in sequences:
         annotation = root / 'annotations' / f'{frames[0].sequence}.txt'
@@ -146,18 +183,25 @@ def input_fingerprint(root: Path, sequences: list[list[Frame]]) -> str:
 
 
 def verify_dataset(root: Path, limit_sequences: int = 0) -> dict:
-    seqs = discover_sequences(root, limit_sequences=limit_sequences)
+    return verify_sequences(root, discover_sequences(root, limit_sequences=limit_sequences))
+
+
+def verify_sequences(root: Path, seqs: list[list[Frame]]) -> dict:
+    """Decode every selected frame and check the inputs against any extraction receipt."""
     names = [s[0].sequence for s in seqs]
     n_annotated = sum(len(f.annotations) for s in seqs for f in s)
     samples = []
-    for seq in seqs[:3]:
-        img = cv2.imread(str(seq[0].path))
-        if img is None:
-            raise ValueError(f'Unable to decode {seq[0].path}')
-        samples.append({'sequence': seq[0].sequence, 'shape': list(img.shape),
-                        'first_frame_gt': len(seq[0].annotations)})
+    for seq in seqs:
+        for frame in seq:
+            img = cv2.imread(str(frame.path))
+            if img is None:
+                raise ValueError(f'Unable to decode {frame.path}')
+            if frame is seq[0] and len(samples) < 3:
+                samples.append({'sequence': frame.sequence, 'shape': list(img.shape),
+                                'first_frame_gt': len(frame.annotations)})
     return {'sequences': len(seqs), 'frames': sum(len(s) for s in seqs),
-            'annotations': n_annotated, 'sample_names': names[:8], 'samples': samples}
+            'annotations': n_annotated, 'sample_names': names[:8], 'samples': samples,
+            'input_sha256': input_fingerprint(root, seqs)}
 
 
 def sha256(path: Path) -> str:

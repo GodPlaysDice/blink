@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+
+import pytest
 import yaml
 
 from blink.cli import main
@@ -6,7 +9,6 @@ from blink.synthetic import generate
 
 
 def test_run_and_sweep_use_the_same_frozen_inputs(tmp_path, capsys):
-    import pytest
     data = generate(tmp_path / 'data', 14, 160)
     window = [{'sequence': 'toy_drone_001', 'start': 3, 'end': 10}]
     config = {
@@ -36,7 +38,6 @@ def test_run_and_sweep_use_the_same_frozen_inputs(tmp_path, capsys):
 
 
 def test_shorter_synthetic_retry_preserves_first_fixture(tmp_path, capsys):
-    from pathlib import Path
     out = tmp_path / 'fixture'
     for frames in (12, 8):
         main(['synthetic', '--out', str(out), '--frames', str(frames), '--size', '120',
@@ -46,3 +47,60 @@ def test_shorter_synthetic_retry_preserves_first_fixture(tmp_path, capsys):
         result_dir = Path(summary['artifacts'])
         assert len(list((result_dir / 'toy_data/sequences/toy_drone_001').glob('*.jpg'))) == frames
     assert len(list((out / 'toy_data/sequences/toy_drone_001').glob('*.jpg'))) == 12
+
+
+def test_named_group_cannot_be_replaced_by_prefix_or_toy_default(tmp_path, monkeypatch, capsys):
+    from blink.cli import _reference_config
+    config = yaml.safe_load(_reference_config().read_text())
+    window = [{'sequence': 'toy_drone_001', 'start': 3, 'end': 5}]
+    config['windows']['heldout'] = window
+    monkeypatch.chdir(tmp_path)
+    Path('configs').mkdir()
+    Path('configs/reference.yaml').write_text(yaml.safe_dump(config))
+    data = generate(tmp_path / 'data', 8, 160)
+    args = ['run', '--detector', 'toy', '--group', 'heldout', '--data', str(data)]
+    main([*args, '--out', 'good'])
+    result = json.loads(capsys.readouterr().out)
+    manifest = json.loads((Path(result['run_dir']) / 'manifest.json').read_text())
+    assert manifest['windows'] == window and result['frames'] == 3
+    with pytest.raises(SystemExit):
+        main([*args, '--limit-frames', '1', '--out', 'ambiguous'])
+    assert 'prefix limits' in capsys.readouterr().err and not Path('ambiguous').exists()
+
+
+def test_explicit_sweep_axes_run_each_candidate_once(tmp_path, capsys):
+    data = generate(tmp_path / 'data', 8, 160)
+    out = tmp_path / 'sweep'
+    main(['sweep', '--detector', 'toy', '--data', str(data), '--out', str(out),
+          '--limit-frames', '2', '--warmup', '0', '--interval', '7',
+          '--novelty', '.07', '--uncertainty', '.3'])
+    assert json.loads(capsys.readouterr().out)['rows'] == 5
+    manifest = json.loads((out / '01_fixed' / 'manifest.json').read_text())
+    assert manifest['policy']['interval'] == 7
+    assert manifest['config']['sweep'] == dict(intervals=[7], novelty_thresholds=[.07],
+                                              uncertainty_thresholds=[.3])
+
+
+@pytest.mark.parametrize('options', [['--score', '2'], ['--novelty', 'nan'],
+                                     ['--device', 'cuda'], ['--limit-frames', '-1']])
+def test_invalid_one_off_options_fail_before_running(tmp_path, options):
+    out = tmp_path / 'invalid'
+    with pytest.raises(SystemExit):
+        main(['run', '--detector', 'toy', '--out', str(out), *options])
+    assert not out.exists()
+
+
+def test_default_config_available_outside_checkout(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    main(['compare', '--dry-run'])
+    assert json.loads(capsys.readouterr().out)['experiment'] == 'visdrone_vid_coco_pilot'
+    with pytest.raises(SystemExit):
+        main(['compare', '--dry-run', '--config', 'missing.yaml'])
+
+
+@pytest.mark.parametrize('policies', ['', 'full,full', 'invalid'])
+def test_synthetic_requires_distinct_valid_policies(tmp_path, policies):
+    out = tmp_path / 'synthetic'
+    with pytest.raises(SystemExit):
+        main(['synthetic', '--out', str(out), '--policies', policies])
+    assert not out.exists()

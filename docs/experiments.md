@@ -33,7 +33,7 @@ Report detector-call fraction, GPU model-forward ms/frame, CPU tracker+gate ms/f
 ## Known limitations to resolve
 
 - COCO-trained pretrained weights mismatch VisDrone categories and aerial appearance.
-- Sparse LK tracking assumes local appearance, can drift during drone camera motion/occlusion.
+- Sparse Lucas–Kanade tracking estimates translation from image features. With too few usable features it reuses the last velocity. A detector refresh updates that velocity using the change in box center divided by the elapsed frames. Camera motion and occlusion can still cause drift.
 - New objects cannot be invented by an old track; require novelty/current-frame evidence or refresh.
 - RANSAC camera-motion compensation can be fooled by dominant moving foreground.
 - Complete CUDA system time, H2D, profiler attribution and memory need actual target-GPU verification.

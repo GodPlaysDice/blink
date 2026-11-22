@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+from dataclasses import asdict
 from pathlib import Path
 from statistics import mean
 from uuid import uuid4
@@ -56,7 +57,8 @@ def _run(config, data, out, detector, policy, group, *, qualification=False):
 
 # These define the device/build where a real qualification remains valid.
 _ENV_KEYS = ('device', 'gpu_name', 'gpu_uuid', 'gpu_driver', 'cuda_version', 'torch',
-             'torchvision', 'python', 'opencv', 'platform', 'processor', 'git_commit', 'git_dirty', 'source_sha256', 'checkpoint_hash')
+             'torchvision', 'python', 'numpy', 'opencv', 'platform', 'processor', 'git_commit',
+             'git_dirty', 'source_sha256', 'checkpoint_hash')
 
 
 def _hardware_identity(env):
@@ -122,7 +124,13 @@ def _validate_qualification(path: Path, config, data, detector):
     if report['input_sha256'] != input_fingerprint(Path(data), frames):
         raise ValueError('Qualification belongs to different input data')
     manifest = _read_manifest(path)
-    if manifest['config'].get('model') != config['model']:
+    # Device and checkpoint bytes were checked above. Identical weights may
+    # have moved between the qualification and the campaign.
+    previous_model = dict(manifest['config']['model'])
+    current_model = dict(config['model'])
+    previous_model.pop('checkpoint', None)
+    current_model.pop('checkpoint', None)
+    if previous_model != current_model:
         raise ValueError('Qualification used different detector settings')
     return report
 
@@ -145,7 +153,8 @@ def _plan(config: dict, group: str) -> dict:
         schedule.append({'repeat': repeat + 1, 'order': order})
     return {'experiment': config['experiment'], 'group': group, 'windows': config['windows'][group],
             'frames_per_run': _window_size(config['windows'][group]), 'model': config['model'],
-            'run': config['run'], 'policies': [policies[n] for n in names], 'schedule': schedule,
+            'run': config['run'], 'policies': [asdict(Policy(**policies[n])) for n in names],
+            'schedule': schedule,
             'runs': len(names) * cfg['repeats'], 'gpu_match_tolerance': cfg['gpu_match_tolerance']}
 
 
@@ -159,6 +168,8 @@ def _identity(manifest):
 
 def _energy_savings(baseline: dict, candidate: dict):
     if (baseline.get('status') != 'measured' or candidate.get('status') != 'measured'
+            or any(e.get('process_check') != 'no_foreign_process_observed'
+                   for e in (baseline, candidate))
             or any(not baseline.get(k) or baseline[k] != candidate.get(k)
                    for k in ('device_uuid', 'scope', 'method'))):
         return None
@@ -185,6 +196,7 @@ def _row(path, m):
     row['new_objects_never_confirmed'] = confirmed['never_detected']
     row['mean_new_object_confirmed_delay_frames'] = confirmed['mean_detected_delay_frames']
     row['energy_status'] = m['energy']['status']
+    row['energy_process_check'] = m['energy'].get('process_check', 'unknown')
     row['gpu_joules_per_frame'] = m['energy']['joules_per_frame']
     return row
 
@@ -195,6 +207,8 @@ def _paired_rows(paths, matched_gpu, tolerance):
     if not paths or len({Path(p).resolve() for p in paths}) != len(paths):
         raise ValueError('Provide a nonempty list of distinct run bundles')
     inputs = [(Path(p), validate_bundle(Path(p))) for p in paths]
+    if len({metrics['run_id'] for _, metrics in inputs}) != len(inputs):
+        raise ValueError('Repeated run identity: copies of one run are the same observation')
     reference = _identity(_read_manifest(inputs[0][0]))
     for path, m in inputs:
         current = _identity(_read_manifest(path))
@@ -204,6 +218,7 @@ def _paired_rows(paths, matched_gpu, tolerance):
     if matched_gpu:
         times = [m['gpu_detector_ms_per_frame'] for _, m in inputs]
         if (len(times) < 2 or reference['environment']['device'] != 'cuda'
+                or not reference['environment']['gpu_uuid']
                 or any(not _positive(t) for t in times) or max(times) > min(times) * (1 + tolerance)):
             raise ValueError('Runs do not satisfy the declared measured GPU ms/frame tolerance')
     baselines = [m for _, m in inputs if m['policy']['name'] == 'full']
@@ -278,6 +293,9 @@ def compare(config: dict, data: Path, out: Path, *, dry_run=False, group='develo
                 metrics = _run(config, data, path, detector, policies[name], group)
                 path = Path(metrics['run_dir'])
                 identity = _identity(_read_manifest(path))
+                if ('qualification' in receipt
+                        and identity['environment'] != receipt['qualification']['environment']):
+                    raise ValueError('Measured run environment differs from its GPU qualification')
                 if reference is not None and identity != reference:
                     raise ValueError('Experiment inputs, software, or hardware changed between runs')
                 reference = identity

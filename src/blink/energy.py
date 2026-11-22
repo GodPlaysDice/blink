@@ -11,6 +11,7 @@ import os
 import threading
 import time
 import uuid
+from contextlib import suppress
 
 SCOPE = 'gpu_board'
 PERIOD_S = 0.1
@@ -33,7 +34,7 @@ def integrate_power(samples, *, max_gap_s):
         return None
     joules = 0.0
     for (t0, w0), (t1, w1) in zip(samples, samples[1:]):
-        if not all(_positive(w) for w in (w0, w1)):
+        if not all(w is not None and math.isfinite(w) and w >= 0 for w in (w0, w1)):
             return None
         gap = t1 - t0
         if not math.isfinite(gap) or not 0 < gap <= max_gap_s:
@@ -86,9 +87,10 @@ class _NvmlBoard:
 
     def watts(self):
         try:
-            return self.api.nvmlDeviceGetPowerUsage(self.handle) / 1000.0
+            milliwatts = self.api.nvmlDeviceGetPowerUsage(self.handle)
         except self.api.NVMLError:
             return None
+        return milliwatts / 1000.0 if 0 <= milliwatts < 2**32 - 1 else None
 
     def foreign_compute_pids(self):
         # Check at interval boundaries. Even empty lists cannot prove the GPU
@@ -100,7 +102,8 @@ class _NvmlBoard:
         return sorted({p.pid for p in processes if p.pid != os.getpid()})
 
     def close(self):
-        self.api.nvmlShutdown()
+        with suppress(self.api.NVMLError):
+            self.api.nvmlShutdown()
 
 
 def _read(call):
@@ -110,8 +113,17 @@ def _read(call):
         return None
 
 
+def _read_counter(board):
+    value = _read(board.counter)
+    # NVML counts unsigned millijoules. It reserves the all-ones value for
+    # unavailable readings. Keep invalid values out of the JSON journal.
+    return value if value is not None and 0 <= value < 2**64 - 1 else None
+
+
 class EnergyMeter:
     def __init__(self, board=None, reason=None, *, period_s=PERIOD_S, clock=time.monotonic):
+        if not 0 < period_s <= threading.TIMEOUT_MAX:
+            raise ValueError('energy sampling period must be positive and within the timer range')
         self.board = board
         self.reason = reason
         self.period_s = period_s
@@ -144,7 +156,8 @@ class EnergyMeter:
                 raise RuntimeError('CUDA and NVML device identities differ')
             return cls(_NvmlBoard(api, handle, actual))
         except (api.NVMLError, OSError, RuntimeError, AttributeError, ValueError) as exc:
-            api.nvmlShutdown()
+            with suppress(api.NVMLError):
+                api.nvmlShutdown()
             return cls(reason=f'board identity unavailable: {exc}')
 
     def __enter__(self):
@@ -163,7 +176,7 @@ class EnergyMeter:
 
     def _read_power(self):
         watts = _read(self.board.watts)
-        self.latest_power_w = watts if _positive(watts) else None
+        self.latest_power_w = watts if watts is not None and math.isfinite(watts) and watts >= 0 else None
         return (self.clock(), self.latest_power_w)
 
     def _sample(self):
@@ -187,7 +200,7 @@ class EnergyMeter:
                 self._stop.clear()
                 self._thread = threading.Thread(target=self._sample, daemon=True)
                 self._thread.start()
-            self._counter = _read(self.board.counter)
+            self._counter = _read_counter(self.board)
         self._start = self.clock()
 
     def stop(self, *, sequence, frames):
@@ -199,7 +212,7 @@ class EnergyMeter:
         last = None
         if self.board is not None:
             if self._counter is not None:
-                counter_end = _read(self.board.counter)
+                counter_end = _read_counter(self.board)
             last = self._read_power()
         self._finish_sampling()
         others = None if self.board is None else _read(self.board.foreign_compute_pids)
@@ -207,13 +220,14 @@ class EnergyMeter:
         joules = None
         reason = self.reason
         power_samples = []
+        process_check = 'unknown'
         if last is not None:
             power_samples = [self._samples[0],
                              *(row for row in self._samples[1:] if self._start < row[0] < end),
                              last]
-            if self._counter is not None:
+            if self._counter is not None and counter_end is not None:
                 method = 'nvml_counter'
-                if self._counter >= 0 and counter_end is not None and counter_end > self._counter:
+                if counter_end > self._counter:
                     joules = (counter_end - self._counter) / 1000.0
                 else:
                     reason = 'missing, reset or unresolved energy counter'
@@ -230,7 +244,10 @@ class EnergyMeter:
                     else:
                         reason = 'missing or insufficiently covered power samples'
             if self._other_before or others:
+                process_check = 'foreign_process_observed'
                 reason, joules = 'another CUDA compute process was observed on the board', None
+            elif self._other_before is not None and others is not None:
+                process_check = 'no_foreign_process_observed'
         if frames <= 0 or end <= self._start:
             reason, joules = 'empty scored interval', None
         return {
@@ -241,6 +258,7 @@ class EnergyMeter:
             'counter_start_mj': self._counter, 'counter_end_mj': counter_end,
             'sample_period_s': self.period_s, 'power_samples_monotonic_s_w': power_samples,
             'other_compute_pids_start': self._other_before, 'other_compute_pids_end': others,
+            'process_check': process_check,
             'joules': joules,
         }
 
@@ -272,6 +290,12 @@ def summarize_energy(intervals):
     reasons = sorted({r['reason'] or 'unavailable' for r in intervals if r['status'] != 'measured'})
     identities = {r['device_uuid'] for r in intervals}
     methods = {r['method'] for r in intervals}
+    checks = {r.get('process_check', 'unknown') for r in intervals}
+    process_check = 'unknown'
+    if 'foreign_process_observed' in checks:
+        process_check = 'foreign_process_observed'
+    elif checks == {'no_foreign_process_observed'}:
+        process_check = 'no_foreign_process_observed'
     if len(identities) > 1 or len(methods) > 1:
         reasons.append('inconsistent telemetry across sequences')
     if not frames:
@@ -282,6 +306,7 @@ def summarize_energy(intervals):
         'reason': ', '.join(reasons) or None, 'frames': frames,
         'method': next(iter(methods)) if len(methods) == 1 else None,
         'device_uuid': next(iter(identities)) if len(identities) == 1 else None,
+        'process_check': process_check,
         'joules': joules, 'joules_per_frame': joules / frames if joules is not None else None,
         'intervals': intervals,
     }

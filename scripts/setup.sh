@@ -6,7 +6,7 @@ case "$mode" in
   cpu) ;;
   gpu)
     if [[ "$(uname -s)/$(uname -m)" != Linux/x86_64 ]]; then
-      echo 'The pinned GPU environment requires Linux x86_64 and an NVIDIA CUDA 12.8-compatible driver.' >&2
+      echo 'The pinned GPU environment requires Linux x86_64 and an NVIDIA CUDA 12.6-compatible driver.' >&2
       exit 2
     fi ;;
   *) echo 'Usage: bash scripts/setup.sh [cpu|gpu]' >&2; exit 2 ;;
@@ -36,7 +36,7 @@ import torch
 from torchvision.ops import nms
 
 if not torch.cuda.is_available():
-    raise SystemExit('CUDA unavailable. Verify the NVIDIA driver and CUDA 12.8 compatibility.')
+    raise SystemExit('CUDA unavailable. Verify the NVIDIA driver and CUDA 12.6 compatibility.')
 boxes = torch.tensor([[1., 1., 4., 4.]], device='cuda')
 assert nms(boxes, torch.ones(1, device='cuda'), 0.5).tolist() == [0]
 print('CUDA/TorchVision operator passed on', torch.cuda.get_device_name())

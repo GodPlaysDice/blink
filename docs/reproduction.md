@@ -21,7 +21,7 @@ make download-val
 make qualify
 ```
 
-Keep the qualification run directory printed by the last command. Its report records the actual TorchVision CUDA calls, the GPU identity, driver, energy availability, and input fingerprint. A machine lacking usable board telemetry can still return timing and quality. A GPU energy comparison requires a measured, comparable reading from both paired runs.
+Keep the qualification run directory printed by the last command. Its report records the actual TorchVision CUDA calls, the GPU identity, driver, energy availability, and input fingerprint. A machine lacking usable board telemetry can still return timing and quality. The comparison reports percentage savings when both runs measured energy on the same board with the same method and their process checks observed no other compute processes at the sequence boundaries. When process visibility is unknown, including in older bundles without that record, the CSV retains available board joules per frame and leaves percentage savings blank.
 
 ## Run the first comparison
 

@@ -56,6 +56,29 @@ def _extract(archive_path: Path, stage: Path, digest: str) -> None:
         'files': files}, sort_keys=True) + '\n')
 
 
+def _extraction_matches(destination: Path, archive_path: Path, digest: str) -> bool:
+    try:
+        root = resolve_visdrone_root(destination)
+        receipt = json.loads((root / '.blink-extraction.json').read_text())
+        if not isinstance(receipt, dict) or receipt.get('archive_sha256') != digest:
+            return False
+        files = receipt.get('files')
+        if not isinstance(files, dict) or not files:
+            return False
+        relative_root = root.relative_to(destination)
+        with zipfile.ZipFile(archive_path) as archive:
+            members = (Path(item.filename) for item in archive.infolist() if not item.is_dir())
+            expected = {p.relative_to(relative_root).as_posix() for p in members
+                        if p.is_relative_to(relative_root / 'sequences')
+                        or p.is_relative_to(relative_root / 'annotations')}
+        actual = {p.relative_to(root).as_posix() for section in ('sequences', 'annotations')
+                  for p in (root / section).rglob('*') if p.is_file()}
+        return (files.keys() == expected == actual
+                and all(sha256(root / name) == value for name, value in files.items()))
+    except (OSError, ValueError):
+        return False
+
+
 def _acquire_zip(path: Path, stage: Path, split: str, expected: str) -> str:
     if path.is_file():
         if sha256(path) == expected:
@@ -73,7 +96,8 @@ def _acquire_zip(path: Path, stage: Path, split: str, expected: str) -> str:
             raise OSError('Google Drive refused the download') from exc
         if not result or not temporary.is_file():
             raise OSError('Empty Google Drive download')
-    except (ImportError, OSError, RuntimeError) as drive_error:
+        _verify_download(temporary, path, expected)
+    except (ImportError, OSError, RuntimeError, ValueError) as drive_error:
         # The same ZIP is available by immutable revision when Drive limits
         # access. Both download paths pass the identical digest check below.
         source = ('https://huggingface.co/datasets/AndriiDemk/visDrone_copy/resolve/'
@@ -84,13 +108,17 @@ def _acquire_zip(path: Path, stage: Path, split: str, expected: str) -> str:
         except OSError as exc:
             raise RuntimeError(f'Download failed via Drive ({drive_error}) and archive mirror ({exc}). '
                                f'Place the official ZIP at {path} and retry.') from exc
+        _verify_download(temporary, path, expected)
+    os.replace(temporary, path)
+    return source
+
+
+def _verify_download(temporary: Path, path: Path, expected: str) -> None:
     actual = sha256(temporary)
     if actual != expected:
         bad = path.with_name(f'{path.name}.invalid-{uuid4().hex[:8]}')
         temporary.rename(bad)
         raise ValueError(f'Archive SHA-256 mismatch: {actual}, expected {expected}. Preserved at {bad}')
-    os.replace(temporary, path)
-    return source
 
 
 def download(split: str, directory: Path, extract: bool = True) -> dict:
@@ -124,24 +152,20 @@ def download(split: str, directory: Path, extract: bool = True) -> dict:
         result['retrieved_from'] = _acquire_zip(path, stage, split, expected)
         if extract:
             destination = directory / split
-            valid = False
-            if destination.exists():
-                try:
-                    root = resolve_visdrone_root(destination)
-                    receipt = json.loads((root / '.blink-extraction.json').read_text())
-                    valid = (receipt['archive_sha256'] == expected and bool(receipt['files'])
-                             and all((root / name).is_file() and sha256(root / name) == value
-                                     for name, value in receipt['files'].items()))
-                except (ValueError, KeyError, OSError):
-                    valid = False
-            if not valid:
+            if not _extraction_matches(destination, path, expected):
                 _extract(path, stage / 'extracted', expected)
+                backup = None
                 if destination.exists():
                     # Preserve manually extracted or damaged data for inspection.
                     backup = directory / f'{split}.previous-{uuid4().hex[:8]}'
                     destination.rename(backup)
                     result['previous_extraction'] = str(backup)
-                os.replace(stage / 'extracted', destination)
+                try:
+                    os.replace(stage / 'extracted', destination)
+                except OSError:
+                    if backup is not None:
+                        backup.rename(destination)
+                    raise
         tmp_receipt = stage / 'receipt.json'
         tmp_receipt.write_text(json.dumps(result, indent=2) + '\n')
         os.replace(tmp_receipt, directory / f'{split}-manifest.json')

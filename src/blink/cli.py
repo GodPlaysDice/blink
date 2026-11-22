@@ -4,13 +4,24 @@ import argparse
 import json
 import platform
 import sys
+import sysconfig
 from pathlib import Path
-from .data import verify_dataset
 from .policies import Policy
 
 
 def _json(data: dict) -> None:
     print(json.dumps(data, indent=2, sort_keys=True, allow_nan=False))
+
+
+def _reference_config() -> Path:
+    relative = Path('configs/reference.yaml')
+    if relative.is_file():
+        return relative
+    package = Path(__file__).resolve().parent
+    checkout = package.parent.parent
+    if package.parent.name == 'src' and (checkout / relative).is_file():
+        return checkout / relative
+    return Path(sysconfig.get_path('data')) / 'share/blink-hpml' / relative
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -39,7 +50,7 @@ def make_parser() -> argparse.ArgumentParser:
             ('qualify', 'Qualify the current GPU on the 30-frame VisDrone pilot'),
             ('compare', 'Run or preview the frozen, repeated comparison')):
         cmd = sub.add_parser(name, help=help_text)
-        cmd.add_argument('--config', type=Path, default=Path('configs/reference.yaml'))
+        cmd.add_argument('--config', type=Path, help='Experiment YAML. Defaults to the reference config')
         cmd.add_argument('--data', type=Path, default=Path('data/visdrone/val'))
         cmd.add_argument('--out', type=Path, default=Path('runs') / name)
         if name == 'compare':
@@ -58,7 +69,8 @@ def make_parser() -> argparse.ArgumentParser:
         cmd = sub.add_parser(name, help='Real-data run' if name == 'run'
                              else 'Policy sweep on real VisDrone images')
         cmd.add_argument('--config', type=Path, help='Frozen YAML. Defaults to configs/reference.yaml for configured runs')
-        cmd.add_argument('--group', choices=['qualification','development','heldout'], default='development')
+        cmd.add_argument('--group', choices=['qualification','development','heldout'],
+                         help='Named windows (development by default for configured runs)')
         cmd.add_argument('--data', type=Path, default=Path('data/visdrone/val'))
         cmd.add_argument('--out', type=Path, default=Path('runs/real'))
         cmd.add_argument('--detector', choices=['torchvision','toy'], default=argparse.SUPPRESS)
@@ -97,15 +109,6 @@ def make_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _make_detector(args):
-    from .detectors import ToyDetector, TorchvisionDetector
-    if args.detector == 'toy':
-        return ToyDetector()
-    return TorchvisionDetector(device=args.device, architecture=args.arch,
-                               checkpoint=args.checkpoint, score_threshold=args.score,
-                               precision=args.precision)
-
-
 def _doctor():
     import cv2
     import numpy
@@ -129,9 +132,9 @@ def _doctor():
 
 def _inspect(args):
     import cv2
-    from .data import discover_sequences, VISDRONE_CLASSES
+    from .data import discover_sequences, verify_sequences, VISDRONE_CLASSES
     seqs = discover_sequences(args.data, limit_sequences=args.limit_sequences)
-    report = verify_dataset(args.data, args.limit_sequences)
+    report = verify_sequences(args.data, seqs)
     from .artifacts import reserve_directory
     args.out = reserve_directory(args.out)
     # Cover the full selected collection, not only three frames per sequence.
@@ -165,15 +168,17 @@ def _synthetic(args):
     from .runner import run_dataset
     from .detectors import ToyDetector
     from .artifacts import reserve_directory
+    names = [p.strip() for p in args.policies.split(',') if p.strip()]
+    if not names or len(names) != len(set(names)):
+        raise ValueError('Synthetic fixture requires a nonempty list of distinct policies')
+    policies = [Policy(name=name, interval=4, novelty_threshold=0.02,
+                       uncertainty_threshold=0.5, max_refresh=7) for name in names]
     args.out = reserve_directory(args.out)
     root = generate(args.out / 'toy_data', args.frames, args.size)
-    policies = [p.strip() for p in args.policies.split(',') if p.strip()]
     results = {}
-    for name in policies:
-        cfg = Policy(name=name, interval=4, novelty_threshold=0.02,
-                     uncertainty_threshold=0.5, max_refresh=7)
-        results[name] = run_dataset(root, args.out / name, ToyDetector(), cfg,
-                                    warmup=0, fps=15, save_video=args.video)
+    for policy in policies:
+        results[policy.name] = run_dataset(root, args.out / policy.name, ToyDetector(), policy,
+                                           warmup=0, fps=15, save_video=args.video)
     summary = {'fixture': 'generated images + labels; CPU pixel detector (NO GPU)',
                'research_benchmark_valid': False,
                'policies': results}
@@ -189,10 +194,13 @@ def _synthetic(args):
 def _run_or_sweep(args):
     from .artifacts import reserve_directory
     from .campaign import analyze, detector_from_config
-    from .config import load_config
+    from .config import load_config, validate_config
+    from .data import VISDRONE_CLASSES, sha256
+    from .detectors import ToyDetector
     from .runner import run_dataset
 
-    config = load_config(args.config or Path('configs/reference.yaml'))
+    config_path = args.config or _reference_config()
+    config = load_config(config_path)
     # Explicit historical CLI settings still work for one-off runs. A named
     # config and a competing override would be ambiguous in a frozen campaign.
     model_keys = {'detector': 'backend', 'arch': 'architecture', 'device': 'device',
@@ -205,9 +213,27 @@ def _run_or_sweep(args):
                               'limit_sequences') if hasattr(args, k)]
     if args.config and overrides:
         raise ValueError('Set these options in the named config: ' + ', '.join(overrides))
+    prefix_requested = hasattr(args, 'limit_sequences') or hasattr(args, 'limit_frames')
+    if args.group and prefix_requested:
+        raise ValueError('Choose a named --group or prefix limits, since they select different frames')
+    if min(getattr(args, 'limit_sequences', 0), getattr(args, 'limit_frames', 0)) < 0:
+        raise ValueError('Sequence and frame limits must be nonnegative')
+    model = config['model']
     for src, dst in model_keys.items():
         if hasattr(args, src):
-            config['model'][dst] = getattr(args, src)
+            model[dst] = getattr(args, src)
+    if model['backend'] == 'toy' and any(hasattr(args, k) for k in model_keys):
+        if (getattr(args, 'device', 'cpu') == 'cuda' or getattr(args, 'precision', 'fp32') == 'amp'
+                or hasattr(args, 'arch') or hasattr(args, 'checkpoint')):
+            raise ValueError('The toy detector uses CPU and fp32 and has no learned architecture or checkpoint')
+        model.update(weights='toy', architecture='toy', device='cpu', precision='fp32',
+                     evaluated_visdrone_ids=list(ToyDetector.supported_classes))
+        model.pop('checkpoint', None)
+        model.pop('sha256', None)
+    elif hasattr(args, 'checkpoint'):
+        checkpoint = Path(args.checkpoint).expanduser().resolve()
+        model.update(weights='custom', checkpoint=str(checkpoint), sha256=sha256(checkpoint),
+                     evaluated_visdrone_ids=list(VISDRONE_CLASSES))
     for src, dst in run_keys.items():
         if hasattr(args, src):
             config['run'][dst] = getattr(args, src)
@@ -217,8 +243,16 @@ def _run_or_sweep(args):
         policies = [p for p in policies if p['name'] == name]
         if not policies:
             raise ValueError(f'Policy {name!r} is missing from the config')
+    for policy in policies:
+        for src, dst in policy_keys.items():
+            if hasattr(args, src):
+                policy[dst] = getattr(args, src)
     grid = config.get('sweep', {})
     if args.command == 'sweep' and grid:
+        for option, axis in [('interval', 'intervals'), ('novelty', 'novelty_thresholds'),
+                             ('uncertainty', 'uncertainty_thresholds')]:
+            if hasattr(args, option):
+                grid[axis] = [getattr(args, option)]
         calibration = []
         for item in policies:
             name = item['name']
@@ -232,28 +266,14 @@ def _run_or_sweep(args):
                 values = []
             calibration.extend([dict(item, **{key: val}) for key, val in values] or [item.copy()])
         policies = calibration
-    for policy in policies:
-        for src, dst in policy_keys.items():
-            if hasattr(args, src):
-                policy[dst] = getattr(args, src)
-    manual_prefix = (hasattr(args, 'limit_sequences') or hasattr(args, 'limit_frames')
-                     or (getattr(args, 'detector', None) == 'toy' and not args.config))
-    windows = None if manual_prefix else config['windows'][args.group]
-    # Use the normal detector adapter for the legacy CLI's custom checkpoints.
+    manual_prefix = prefix_requested or (getattr(args, 'detector', None) == 'toy'
+                                         and not args.config and not args.group)
+    windows = None if manual_prefix else config['windows'][args.group or 'development']
+    if overrides:
+        validate_config(config, config_path)
+    detector = detector_from_config(config)
     if any(hasattr(args, k) for k in model_keys):
-        model = config['model']
-        detector = _make_detector(argparse.Namespace(
-            detector=model['backend'], device=model['device'], arch=model['architecture'],
-            checkpoint=model.get('checkpoint'), score=model['score_threshold'],
-            precision=model['precision']))
         model['device'] = detector.device
-        model['evaluated_visdrone_ids'] = list(detector.supported_classes)
-        if model['backend'] == 'toy':
-            model.update(weights='toy', architecture='toy', precision='fp32')
-        elif model.get('checkpoint'):
-            model.update(weights='custom', sha256=detector.checkpoint_hash)
-    else:
-        detector = detector_from_config(config)
     run = config['run']
     directory = args.out if args.command == 'run' else reserve_directory(args.out)
     paths = []
@@ -315,7 +335,7 @@ def main(argv: list[str] | None = None) -> None:
         elif args.command in ('compare', 'qualify'):
             from .campaign import compare, qualify
             from .config import load_config
-            config = load_config(args.config)
+            config = load_config(args.config or _reference_config())
             if args.command == 'qualify':
                 result = qualify(config, args.data, args.out)
             else:

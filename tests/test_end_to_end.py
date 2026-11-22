@@ -79,3 +79,20 @@ def test_annotation_preview_reaches_requested_number(tmp_path: Path):
     report = _inspect(args)
     assert report['previews_written'] == 10
     assert len(list((tmp_path / 'out').glob('*.jpg'))) == 10
+
+
+def test_long_synthetic_sequence_labels_match_visible_objects(tmp_path):
+    import cv2
+    from blink.data import discover_sequences
+    from blink.evaluation import evaluate_sequence
+
+    frames = discover_sequences(generate(tmp_path, frames=110, size=80))[0]
+    detector = ToyDetector()
+    outputs = {}
+    for frame in frames:
+        for annotation in frame.annotations:
+            box = annotation.detection.box
+            assert box == box.clipped(80, 80)
+        outputs[frame.index] = detector.detect(cv2.imread(str(frame.path)))[0]
+    result = evaluate_sequence(frames, outputs, detector.supported_classes)
+    assert (result['tp'], result['fp'], result['fn']) == (166, 0, 0)

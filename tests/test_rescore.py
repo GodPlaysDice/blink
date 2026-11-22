@@ -1,4 +1,5 @@
 import csv
+import json
 
 import pytest
 
@@ -26,4 +27,25 @@ def test_offline_rescore_and_changed_annotation_rejection(tmp_path):
     annotation = data / 'annotations' / 'toy_drone_001.txt'
     annotation.write_text('', encoding='utf-8')
     with pytest.raises(ValueError, match='fingerprint'):
+        rescore_run(bundle, data)
+
+
+def test_replay_rejects_frame_events_replaced_after_validation(tmp_path, monkeypatch):
+    from blink import rescore
+
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    bundle = tmp_path / 'run'
+    run_dataset(data, bundle, ToyDetector(), Policy('full'), limit_frames=2, warmup=0)
+    read_bundle = rescore.read_bundle
+
+    def change_event(run):
+        result = read_bundle(run)
+        events = run / 'frames.jsonl'
+        records = [json.loads(line) for line in events.read_text().splitlines()]
+        records[0]['frame_path'] = 'different-image.jpg'
+        events.write_text(''.join(json.dumps(record) + '\n' for record in records))
+        return result
+
+    monkeypatch.setattr(rescore, 'read_bundle', change_event)
+    with pytest.raises(ValueError, match='checksum mismatch'):
         rescore_run(bundle, data)

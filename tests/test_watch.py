@@ -57,6 +57,45 @@ def test_live_attach_partial_record_seek_and_detach(tmp_path):
     assert trace.read_bytes() == before
 
 
+def test_completion_during_poll_never_returns_a_terminal_partial_trace(tmp_path, monkeypatch):
+    status = tmp_path / "status.json"
+    status.write_text('{"status":"running"}')
+    trace = tmp_path / "frames.jsonl"
+    trace.write_text(json.dumps(write_event(1, 5, 1)) + "\n")
+    log = FrameLog(tmp_path)
+    refresh = log._refresh
+
+    def finish_after_reader_hits_eof():
+        refresh()
+        with trace.open("a") as stream:
+            stream.write(json.dumps(write_event(2, 15, 0)) + "\n")
+        status.write_text('{"status":"complete"}')
+        monkeypatch.setattr(log, "_refresh", refresh)
+
+    monkeypatch.setattr(log, "_refresh", finish_after_reader_hits_eof)
+    partial = log.telemetry()
+    assert (partial["status"], partial["count"]) == ("running", 1)
+    final = log.telemetry()
+    assert (final["status"], final["count"]) == ("complete", 2)
+
+
+def test_open_legacy_monitor_rejoins_timings_when_writer_finishes(tmp_path):
+    rows = [{"sequence": "old", "frame_index": i, "objects": []} for i in (1, 2)]
+    (tmp_path / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    timing = tmp_path / "timings.csv"
+    timing.write_text("sequence,frame_index,action,latency_ms\nold,1,1,10\nold,")
+    log = FrameLog(tmp_path)
+    assert log.snapshot()["p95_latency_ms"] == 10
+    assert log.telemetry()["points"][-1]["action"] is None
+    with timing.open("a") as stream:
+        stream.write("2,0,20\n")
+    (tmp_path / "metrics.json").write_text("{}")
+    state = log.snapshot()
+    assert (state["status"], state["detector_calls"], state["p95_latency_ms"]) == (
+        "legacy", 1, 19.5)
+    assert log.telemetry()["points"][-1]["call_fraction"] == .5
+
+
 def test_image_relocation_and_api(tmp_path):
     from blink.synthetic import generate
     data = generate(tmp_path / "relocated", frames=2, size=100)
@@ -118,6 +157,8 @@ def test_source_path_is_confined_to_data_root(tmp_path):
 def test_legacy_replay_joins_original_timings(tmp_path):
     from blink.synthetic import generate
     data = generate(tmp_path / "data", frames=2, size=100)
+    source = data / "sequences" / "toy_drone_001" / "img0000001.jpg"
+    source = source.rename(source.with_name("0000001.jpeg"))
     row = {"sequence": "toy_drone_001", "frame_index": 1, "objects": []}
     (tmp_path / "metrics.json").write_text(json.dumps({"dataset": str(data)}))
     (tmp_path / "frames.jsonl").write_text(json.dumps(row) + "\n")
@@ -126,7 +167,7 @@ def test_legacy_replay_joins_original_timings(tmp_path):
     state = log.snapshot()
     assert state["status"] == "legacy" and state["p95_latency_ms"] == 9
     assert state["event"]["timing"]["reason"] == "initial"
-    assert log.image(1)[0] == "image/jpeg"
+    assert log.image(1) == ("image/jpeg", source.read_bytes())
 
 
 @pytest.mark.skipif(not os.environ.get("BLINK_TEST_BROWSER"), reason="Set BLINK_TEST_BROWSER to a Chrome executable")
@@ -140,8 +181,10 @@ def test_browser_renders_bookmarked_overlay(tmp_path):
     run = tmp_path / "run"
     run.mkdir()
     (run / "frames.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-    (run / "status.json").write_text('{"status":"running"}')
-    with ThreadingHTTPServer(("127.0.0.1", 0), _handler(FrameLog(run, data))) as server:
+    (run / "status.json").write_text('{"status":"complete"}')
+    log = FrameLog(run, data)
+    log.snapshot = Mock(wraps=log.snapshot)
+    with ThreadingHTTPServer(("127.0.0.1", 0), _handler(log)) as server:
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -158,3 +201,4 @@ def test_browser_renders_bookmarked_overlay(tmp_path):
     assert 'aria-label="toy_drone_001 source frame 1, 1 recorded boxes"' in render.stdout
     assert 'id="reason">Detect · initial</dd>' in render.stdout
     assert 'id="power">Unavailable</dd>' in render.stdout
+    assert log.snapshot.call_count == 2  # One state request and one image request.

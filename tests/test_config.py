@@ -40,3 +40,22 @@ def test_bad_configs_fail_explicitly(tmp_path, defect):
     target.write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError):
         load_config(target)
+
+
+@pytest.mark.parametrize('comparison', [
+    {'policies': ['full']}, {'policies': ['fixed', 'predictive']}, {'gpu_match_tolerance': 1},
+])
+def test_rejects_unusable_campaign_before_start(tmp_path, comparison):
+    config = yaml.safe_load(CONFIG.read_text())
+    config['comparison'].update(comparison)
+    path = tmp_path / 'campaign.yaml'
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError):
+        load_config(path)
+
+
+def test_duplicate_keys_do_not_override_the_frozen_protocol(tmp_path):
+    path = tmp_path / 'campaign.yaml'
+    path.write_text(CONFIG.read_text().replace('  repeats: 3', '  repeats: 3\n  repeats: 1'))
+    with pytest.raises(ValueError, match='Duplicate configuration key.*repeats'):
+        load_config(path)

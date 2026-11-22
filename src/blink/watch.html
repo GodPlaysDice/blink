@@ -60,10 +60,15 @@ const el = id => document.getElementById(id);
 const bookmark = Number(new URLSearchParams(location.hash.slice(1)).get("at"));
 let selected = Number.isInteger(bookmark) && bookmark > 0 ? bookmark : null;
 let following = selected === null, playing = false, count = 0, shown = 0;
-let imagePosition = 0, generation = 0, timer;
+let imagePosition = 0, generation = 0, active = false, timer;
 const names = ["","pedestrian","people","bicycle","car","van","truck","tricycle","awning-tricycle","bus","motor"];
-function number(value, unit) {
-  return value === null || value === undefined || value === "" ? "—" : Number(value).toFixed(1) + " " + unit;
+function reading(value) {
+  const n = Number(value);
+  return value == null || value === "" || !Number.isFinite(n) || n < 0 ? null : n;
+}
+function number(value, unit, missing = "—") {
+  const n = reading(value);
+  return n === null ? missing : n.toFixed(1) + " " + unit;
 }
 function choose(at) {
   following = false; playing = false;
@@ -74,7 +79,11 @@ function controls() {
   el("live").setAttribute("aria-pressed", String(following));
   el("play").textContent = playing ? "Pause" : "Play";
 }
-el("live").onclick = () => {following = true; playing = false; selected = null; requestUpdate()};
+el("live").onclick = () => {
+  following = true; playing = false; selected = null;
+  history.replaceState(null, "", location.pathname + location.search);
+  requestUpdate();
+};
 el("slider").oninput = e => choose(Number(e.target.value));
 el("prev").onclick = () => choose((selected || shown) - 1);
 el("next").onclick = () => choose((selected || shown) + 1);
@@ -88,17 +97,21 @@ el("bookmark").onclick = () => {
   if (shown) {history.replaceState(null, "", "#at=" + shown); choose(shown)}
 };
 function requestUpdate() {
-  clearTimeout(timer); controls(); tick(++generation);
+  generation++;
+  clearTimeout(timer); controls(); tick();
 }
 async function draw(state, token) {
   const event = state.event, canvas = el("view");
+  imagePosition = 0;
+  canvas.getContext("2d").clearRect(0,0,canvas.width,canvas.height);
+  canvas.removeAttribute("aria-label");
+  el("notice").textContent = "Loading source frame…";
+  el("notice").hidden = false;
   const image = new Image();
   image.src = "/image?at=" + state.position;
   try {await image.decode()} catch {
     if (token === generation) {
-      canvas.getContext("2d").clearRect(0,0,canvas.width,canvas.height);
       el("notice").textContent = "Source image unavailable. Reopen with --data pointing to the matching dataset.";
-      el("notice").hidden = false;
     }
     return;
   }
@@ -123,8 +136,11 @@ async function draw(state, token) {
   el("notice").hidden = true;
   imagePosition = state.position;
 }
-async function tick(token) {
-  let delay = 250;
+async function tick() {
+  if (active) return;
+  active = true;
+  const token = generation;
+  let delay = 250, finished = false;
   try {
     const target = following ? "" : "?at=" + selected;
     const response = await fetch("/state" + target);
@@ -132,6 +148,7 @@ async function tick(token) {
     const s = await response.json();
     if (token !== generation) return;
     count = s.count;
+    const terminal = ["complete","failed","legacy"].includes(s.status);
     el("status").textContent = s.status + " · " + count + " recorded";
     if (s.event) {
       shown = s.position;
@@ -140,22 +157,29 @@ async function tick(token) {
       el("frame").textContent = event.sequence + " · source frame " + event.frame_index;
       el("slider").max = count; el("slider").value = shown;
       el("position").textContent = shown + " / " + count;
-      const decision = t.action === null || t.action === undefined ? "" : Number(t.action) ? "Detect" : "Propagate";
+      const action = reading(t.action);
+      const decision = action === 1 ? "Detect" : action === 0 ? "Propagate" : "";
       el("reason").textContent = [decision, t.reason].filter(Boolean).join(" · ") || "—";
       el("calls").textContent = s.call_fraction === null ? "—" : s.detector_calls + " / " + shown + " (" + (s.call_fraction*100).toFixed(0) + "%)";
       el("latency").textContent = number(t.latency_ms,"ms");
       el("p95").textContent = number(s.p95_latency_ms,"ms");
       el("p95label").textContent = "P95 · last " + s.window_frames + " frames";
-      el("power").textContent = t.power_w == null ? "Unavailable" : number(t.power_w,"W");
+      el("power").textContent = number(t.power_w,"W","Unavailable");
       if (shown !== imagePosition) await draw(s, token);
       if (token !== generation) return;
       if (playing && shown < count) {selected = shown + 1; delay = 100}
       else if (playing) {playing = false; controls()}
+    } else if (terminal) {
+      el("notice").textContent = "No frames recorded.";
     }
+    finished = terminal && !playing;
   } catch (error) {
     if (token === generation) el("status").textContent = error.message;
+  } finally {
+    active = false;
+    if (token !== generation) tick();
+    else if (!finished) timer = setTimeout(tick, delay);
   }
-  if (token === generation) timer = setTimeout(() => tick(token), delay);
 }
 requestUpdate();
 </script>

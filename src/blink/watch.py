@@ -62,6 +62,9 @@ class FrameLog:
         self.next_offset = 0
         self.lock = Lock()
         self.legacy_timings: dict[tuple[str, int], dict] | None = None
+        self.legacy_complete = False
+        self.legacy_image_sequence: tuple[Path, str] | None = None
+        self.legacy_images: dict[int, Path] = {}
         self.recent: deque[tuple[int | None, float | None]] = deque(maxlen=WINDOW)
 
     def _timing(self, event: dict) -> dict:
@@ -70,11 +73,13 @@ class FrameLog:
         # Original bundles put all timing fields in a separate CSV.
         if self.legacy_timings is None:
             path = self.run / "timings.csv"
-            if not path.exists():
-                return {}
-            with path.open(encoding="utf-8", newline="") as stream:
-                self.legacy_timings = {(r["sequence"], int(r["frame_index"])): r
-                                       for r in csv.DictReader(stream)}
+            self.legacy_timings = {}
+            if path.is_file():
+                with path.open(encoding="utf-8", newline="") as stream:
+                    lines = stream if self.legacy_complete else (
+                        line for line in stream if line.endswith("\n"))
+                    self.legacy_timings = {(r["sequence"], int(r["frame_index"])): r
+                                           for r in csv.DictReader(lines)}
         return self.legacy_timings.get((event["sequence"], event["frame_index"]), {})
 
     def _refresh(self) -> None:
@@ -113,10 +118,21 @@ class FrameLog:
                 self.next_offset = stream.tell()
 
     def _cursor(self, at: int | None) -> dict:
-        self._refresh()
+        # Read the receipt before EOF. A terminal response then includes every
+        # frame the writer flushed before publishing that receipt.
         status = _read_json(self.run / "status.json").get("status")
         if status is None:
             status = "legacy" if (self.run / "metrics.json").is_file() else "waiting"
+        if status == "legacy" and not self.legacy_complete:
+            self.legacy_complete = True
+            # The original writer emitted frames first, timings second, metrics
+            # last. Rejoin once if we attached before its timing table was ready.
+            if self.legacy_timings is not None:
+                self.legacy_timings = None
+                self.entries.clear()
+                self.recent.clear()
+                self.next_offset = 0
+        self._refresh()
         count = len(self.entries)
         position = at if at is not None else (count or None)
         if position is not None and not 1 <= position <= count:
@@ -173,10 +189,18 @@ class FrameLog:
         if event.get("frame_path"):
             path = (root / event["frame_path"]).resolve()
         else:
-            # Old runs with imgNNNNNNN.jpg naming may store the enclosing archive folder.
-            from .data import resolve_visdrone_root
-            path = (resolve_visdrone_root(root) / "sequences" / event["sequence"]
-                    / f"img{event['frame_index']:07d}.jpg").resolve()
+            from .data import index_sequence_images, resolve_visdrone_root
+            key = (root, event["sequence"])
+            with self.lock:
+                if key != self.legacy_image_sequence:
+                    directory = (resolve_visdrone_root(root) / "sequences" / event["sequence"]).resolve()
+                    if not directory.is_relative_to(root):
+                        raise ValueError("Frame must be under the data root")
+                    self.legacy_images = index_sequence_images(directory)
+                    self.legacy_image_sequence = key
+                if event["frame_index"] not in self.legacy_images:
+                    raise FileNotFoundError("Recorded source frame missing from the matching dataset.")
+                path = self.legacy_images[event["frame_index"]].resolve()
         media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
         if not path.is_relative_to(root) or path.suffix.lower() not in media:
             raise ValueError("Frame must be a recorded JPEG or PNG under the data root")

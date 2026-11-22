@@ -12,6 +12,22 @@ from .data import COCO_PILOT_CLASSES, validate_window
 from .policies import Policy
 
 
+class _ConfigLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        keys = set()
+        for key_node, _ in node.value:
+            if key_node.tag == 'tag:yaml.org,2002:merge':
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            line = key_node.start_mark.line + 1
+            if not isinstance(key, str):
+                raise ValueError(f'Configuration keys must be strings (line {line})')
+            if key in keys:
+                raise ValueError(f'Duplicate configuration key {key!r} on line {line}')
+            keys.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def _mapping(value, required, optional=()):
     if not isinstance(value, dict):
         raise ValueError('Expected a configuration mapping')
@@ -37,9 +53,15 @@ def load_config(path: str | Path) -> dict:
     """Read one complete benchmark configuration. All ranges use source frame IDs."""
     path = Path(path)
     try:
-        cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+        cfg = yaml.load(path.read_text(encoding='utf-8'), Loader=_ConfigLoader)
     except yaml.YAMLError as exc:
         raise ValueError(f'Malformed YAML in {path}: {exc}') from exc
+    return validate_config(cfg, path)
+
+
+def validate_config(cfg: dict, path: str | Path) -> dict:
+    """Validate effective settings and resolve checkpoint paths relative to the config file."""
+    path = Path(path)
     _mapping(cfg, ('experiment', 'model', 'run', 'windows', 'policies', 'comparison'), ('sweep',))
     if not isinstance(cfg['experiment'], str) or not cfg['experiment'].strip():
         raise ValueError('experiment must be a nonempty name')
@@ -70,7 +92,8 @@ def load_config(path: str | Path) -> dict:
         m['checkpoint'] = str((path.parent / Path(m['checkpoint']).expanduser()).resolve())
     elif 'checkpoint' in m or 'sha256' in m:
         raise ValueError('Only custom weights accept a checkpoint or sha256 override')
-    if m['evaluated_visdrone_ids'] != classes:
+    ids = m['evaluated_visdrone_ids']
+    if ids != classes or not all(type(value) is int for value in ids):
         raise ValueError(f'The model requires this evaluated class list: {classes}')
 
     windows = _mapping(cfg['windows'], ('qualification', 'development', 'heldout'))
@@ -102,20 +125,17 @@ def load_config(path: str | Path) -> dict:
         if policy.name in names:
             raise ValueError(f'Duplicate policy: {policy.name}')
         names.add(policy.name)
-        _positive_int(policy.interval, 'interval')
-        _positive_int(policy.max_refresh, 'max_refresh')
-        _number(policy.novelty_threshold, 'novelty_threshold', maximum=1)
-        _number(policy.uncertainty_threshold, 'uncertainty_threshold')
-        if type(policy.compensate_camera) is not bool:
-            raise ValueError('compensate_camera must be true or false')
 
     comparison = _mapping(cfg['comparison'], ('policies', 'repeats', 'gpu_match_tolerance'))
     methods = comparison['policies']
-    if (not isinstance(methods, list) or not methods or any(not isinstance(x, str) for x in methods)
-            or len(set(methods)) != len(methods) or not set(methods) <= names):
-        raise ValueError('Comparison methods must be distinct names of configured policies')
+    if (not isinstance(methods, list) or len(methods) < 2 or 'full' not in methods
+            or any(not isinstance(x, str) for x in methods) or len(set(methods)) != len(methods)
+            or not set(methods) <= names):
+        raise ValueError('Comparison needs distinct configured policies including full and a candidate')
     _positive_int(comparison['repeats'], 'repeats')
     _number(comparison['gpu_match_tolerance'], 'gpu_match_tolerance', maximum=1)
+    if comparison['gpu_match_tolerance'] == 1:
+        raise ValueError('gpu_match_tolerance must be below 1')
     if 'sweep' in cfg:
         grid = _mapping(cfg['sweep'], ('intervals', 'novelty_thresholds', 'uncertainty_thresholds'))
         for key, values in grid.items():

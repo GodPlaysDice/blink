@@ -1,6 +1,7 @@
 """Causal, interpretable detect-or-track scheduling policies."""
 from __future__ import annotations
 from dataclasses import dataclass
+from math import isfinite
 from time import perf_counter
 import cv2
 import numpy as np
@@ -16,10 +17,20 @@ class Policy:
     compensate_camera: bool = False
 
     def __post_init__(self):
-        if self.name not in {'full', 'fixed', 'frame_diff', 'uncertainty', 'predictive'}:
+        if self.name not in ('full', 'fixed', 'frame_diff', 'uncertainty', 'predictive'):
             raise ValueError(f'Unknown policy {self.name}')
-        if self.interval < 1 or self.max_refresh < 1:
-            raise ValueError('interval and max_refresh must be positive')
+        for name in ('interval', 'max_refresh'):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f'{name} must be a positive integer')
+        for name in ('novelty_threshold', 'uncertainty_threshold'):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not isfinite(value) or value < 0:
+                raise ValueError(f'{name} must be finite and nonnegative')
+        if self.novelty_threshold > 1:
+            raise ValueError('novelty_threshold must be <= 1')
+        if type(self.compensate_camera) is not bool:
+            raise ValueError('compensate_camera must be true or false')
 
     @property
     def needs_novelty(self) -> bool:

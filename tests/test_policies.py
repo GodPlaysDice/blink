@@ -37,3 +37,14 @@ def test_novelty_is_only_from_images():
 def test_invalid_policy():
     with pytest.raises(ValueError):
         Policy(name='unknown')
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('interval', 1.5), ('interval', True), ('max_refresh', 0),
+    ('novelty_threshold', float('nan')), ('novelty_threshold', 1.1),
+    ('uncertainty_threshold', float('inf')), ('uncertainty_threshold', -0.1),
+    ('compensate_camera', 'false'),
+])
+def test_direct_policy_rejects_invalid_benchmark_settings(field, value):
+    with pytest.raises(ValueError, match=field):
+        Policy(**{field: value})

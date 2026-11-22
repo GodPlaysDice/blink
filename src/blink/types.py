@@ -1,6 +1,7 @@
 """Small explicit data contracts shared by detector, tracker, and evaluator."""
 from __future__ import annotations
 from dataclasses import dataclass, replace
+from math import isfinite
 from pathlib import Path
 
 
@@ -12,6 +13,8 @@ class Box:
     y2: float
 
     def __post_init__(self) -> None:
+        if not all(isfinite(v) for v in (self.x1, self.y1, self.x2, self.y2)):
+            raise ValueError(f'Box coordinates must be finite: {self}')
         if self.x2 <= self.x1 or self.y2 <= self.y1:
             raise ValueError(f"Invalid non-positive box: {self}")
 
@@ -48,6 +51,10 @@ class Detection:
     score: float = 1.0
     track_id: int = -1
     source: str = "detector"
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.score):
+            raise ValueError(f'Detection score must be finite: {self.score}')
 
 
 @dataclass(frozen=True)

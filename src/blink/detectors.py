@@ -1,6 +1,8 @@
 """Detector adapters with explicit CPU wall and completed CUDA timing."""
 from __future__ import annotations
 from dataclasses import dataclass
+import hashlib
+import io
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import urlparse
@@ -87,6 +89,8 @@ class TorchvisionDetector:
             raise ValueError('AMP mode requires CUDA in this controlled experiment')
         self.precision = precision
         self.architecture = architecture
+        if not 0 <= score_threshold <= 1:
+            raise ValueError('score_threshold must be between zero and one')
         self.threshold = score_threshold
         self.name = f'torchvision-{architecture}'
         if architecture == 'mobile320':
@@ -109,11 +113,15 @@ class TorchvisionDetector:
             if not ckpt_path.exists():
                 raise FileNotFoundError(ckpt_path)
             self.model = builder(weights=None, weights_backbone=None, num_classes=11)
-            try:
-                state = torch.load(ckpt_path, map_location='cpu', weights_only=True)
-            except Exception as exc:
-                raise RuntimeError('Expected a trusted TorchVision-compatible state_dict. '
-                                   'Do not use an unreviewed pickle checkpoint.') from exc
+            # The recorded digest must identify the exact bytes deserialized,
+            # even when a training job publishes a new checkpoint at this path.
+            with io.BytesIO(ckpt_path.read_bytes()) as snapshot:
+                self.checkpoint_hash = hashlib.sha256(snapshot.getbuffer()).hexdigest()
+                try:
+                    state = torch.load(snapshot, map_location='cpu', weights_only=True)
+                except Exception as exc:
+                    raise RuntimeError('Expected a trusted TorchVision-compatible state_dict. '
+                                       'Do not use an unreviewed pickle checkpoint.') from exc
             if isinstance(state, dict) and 'state_dict' in state:
                 state = state['state_dict']
             if isinstance(state, dict) and 'model' in state and isinstance(state['model'], dict):
@@ -122,7 +130,11 @@ class TorchvisionDetector:
             self.weights_description = 'user-supplied VisDrone 10-class checkpoint; provenance unverified'
             self.supported_classes = tuple(VISDRONE_CLASSES)
             self.label_map = {v: v for v in VISDRONE_CLASSES}
-            self.checkpoint_hash = sha256(ckpt_path)
+        if self.threshold <= self.model.roi_heads.score_thresh:
+            # TorchVision uses strict greater-than before NMS. The previous
+            # representable value preserves equality without flooding NMS.
+            dtype = np.float16 if self.precision == 'amp' else np.float32
+            self.model.roi_heads.score_thresh = float(np.nextafter(dtype(self.threshold), dtype(-np.inf)))
         self.model.to(self.device).eval()
         self.peak_memory_bytes = 0
 

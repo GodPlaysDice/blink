@@ -1,5 +1,6 @@
 import csv
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ def test_dry_plan_resolves_reference_without_creating_files(tmp_path):
     plan = compare(config, tmp_path / 'missing-data', tmp_path / 'result', dry_run=True)
     assert not (tmp_path / 'result').exists()
     assert plan['runs'] == 9 and plan['frames_per_run'] == 180
+    assert plan['policies'][0]['compensate_camera'] is False
     for pos in range(3):
         assert {r['order'][pos] for r in plan['schedule']} == {'full', 'fixed', 'predictive'}
 
@@ -51,6 +53,11 @@ def test_repeats_pair_and_reject_incompatible_windows(tmp_path):
     assert len(rows) == 9
     assert all(r['gpu_energy_savings_pct_vs_full'] == '' for r in rows)
     assert all(r['f1_change_vs_full'] == '0.0' for r in rows if r['policy'] == 'full')
+    first_bundle = Path(result['run_dir']) / result['completed_runs'][0]
+    copied = tmp_path / 'copied'
+    shutil.copytree(first_bundle, copied)
+    with pytest.raises(ValueError, match='Repeated run identity'):
+        analyze([first_bundle, copied], tmp_path / 'duplicates.csv')
     config['windows']['development'][0]['start'] = 1
     config['comparison']['repeats'] = 1
     other = compare(config, data, tmp_path / 'study')
@@ -93,11 +100,15 @@ def test_qualification_needs_real_cuda(tmp_path):
 def test_missing_sensor_and_signed_savings():
     from blink.campaign import _energy_savings
     base = {'status': 'measured', 'method': 'nvml_counter', 'device_uuid': 'GPU-abc',
-            'scope': 'gpu_board', 'joules_per_frame': 2.0}
+            'scope': 'gpu_board', 'process_check': 'no_foreign_process_observed',
+            'joules_per_frame': 2.0}
     assert _energy_savings(base, {**base, 'joules_per_frame': 3}) == pytest.approx(-50)
     assert _energy_savings(base, {**base, 'joules_per_frame': 0.5}) == pytest.approx(75)
     assert _energy_savings(base, {**base, 'method': 'nvml_sampled_power'}) is None
     assert _energy_savings(base, {**base, 'status': 'unavailable'}) is None
+    assert _energy_savings(base, {**base, 'process_check': 'unknown'}) is None
+    legacy = {k: v for k, v in base.items() if k != 'process_check'}
+    assert _energy_savings(legacy, base) is None
 
 
 def test_qualification_checks_each_cuda_event(tmp_path, monkeypatch):
@@ -126,8 +137,10 @@ def test_equal_compute_analysis_uses_measured_ms_per_input_frame(tmp_path, monke
     manifests = dict(windows=[], warmup=0, save_video=False, paced=False, fps=15, model={},
                      scoring={}, input_sha256='abc', supported_classes=[4], tracker_max_age=16,
                      environment={'device': 'cuda', 'gpu_uuid': 'GPU-test'})
-    record = {'policy': {'name': 'fixed'}, 'frames': 100, 'gpu_detector_ms_per_frame': 1.0}
+    record = {'run_id': 'first', 'policy': {'name': 'fixed'}, 'frames': 100,
+              'gpu_detector_ms_per_frame': 1.0}
     records = {first: record, second: deepcopy(record)}
+    records[second]['run_id'] = 'second'
     records[second]['gpu_detector_ms_per_frame'] = 1.04
     monkeypatch.setattr(campaign, 'validate_bundle', lambda p: records[p])
     monkeypatch.setattr(campaign, '_read_manifest', lambda _: manifests)
@@ -136,6 +149,48 @@ def test_equal_compute_analysis_uses_measured_ms_per_input_frame(tmp_path, monke
     records[second]['gpu_detector_ms_per_frame'] = 1.06
     with pytest.raises(ValueError, match='tolerance'):
         campaign._paired_rows([first, second], True, .05)
+    records[second]['gpu_detector_ms_per_frame'] = 1.0
+    manifests['environment']['gpu_uuid'] = None
+    with pytest.raises(ValueError, match='measured GPU'):
+        campaign._paired_rows([first, second], True, .05)
+
+
+def test_first_measurement_must_match_qualification(tmp_path, monkeypatch):
+    import blink.campaign as campaign
+    from blink.detectors import ToyDetector
+
+    config = fixture_config()
+    config['model']['backend'] = 'torchvision'
+    data = generate(tmp_path / 'frames', frames=8, size=160)
+    monkeypatch.setattr(campaign, '_validate_qualification',
+                        lambda *args: {'environment': {'gpu_uuid': 'changed'}})
+    with pytest.raises(ValueError, match='differs from its GPU qualification'):
+        compare(config, data, tmp_path / 'study', qualification=tmp_path / 'qualification',
+                detector_factory=lambda _: ToyDetector())
+    receipt = json.loads((tmp_path / 'study' / 'campaign.json').read_text())
+    assert receipt['status'] == 'failed' and receipt['completed_runs'] == []
+
+
+def test_qualification_follows_checkpoint_bytes_across_mounts(tmp_path, monkeypatch):
+    import blink.campaign as campaign
+    import blink.data as data_module
+    import blink.runner as runner
+
+    config = fixture_config()
+    config['windows']['qualification'] = config['windows']['development']
+    config['model'].update(checkpoint='/new/model.pt', sha256='b' * 64)
+    previous = dict(config['model'], checkpoint='/old/model.pt')
+    env = {'device': 'cuda', 'checkpoint_hash': 'b' * 64}
+    monkeypatch.setattr(campaign, '_qualification_report', lambda _: {
+        'environment': campaign._hardware_identity(env), 'input_sha256': 'data'})
+    monkeypatch.setattr(campaign, '_read_manifest', lambda _: {'config': {'model': previous}})
+    monkeypatch.setattr(runner, 'device_info', lambda _: env)
+    monkeypatch.setattr(data_module, 'discover_sequences', lambda *args, **kwargs: [])
+    monkeypatch.setattr(data_module, 'input_fingerprint', lambda *args: 'data')
+    assert campaign._validate_qualification(tmp_path, config, tmp_path, None)['input_sha256'] == 'data'
+    previous['score_threshold'] = .9
+    with pytest.raises(ValueError, match='different detector settings'):
+        campaign._validate_qualification(tmp_path, config, tmp_path, None)
 
 
 @pytest.mark.parametrize('commit,dirty', [(None, False), ('a' * 40, True), ('a' * 40, None)])

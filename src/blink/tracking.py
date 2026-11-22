@@ -10,6 +10,7 @@ from .types import Detection
 @dataclass
 class _Track:
     detection: Detection
+    observed_center: tuple[float, float]
     vx: float = 0.0
     vy: float = 0.0
     age: int = 0
@@ -18,6 +19,8 @@ class _Track:
 
 class SceneTracker:
     def __init__(self, max_age: int = 16):
+        if type(max_age) is not int or max_age < 1:
+            raise ValueError('max_age must be a positive integer')
         self.max_age = max_age
         self._tracks: list[_Track] = []
         self._gray: np.ndarray | None = None
@@ -82,16 +85,20 @@ class SceneTracker:
         match_by_new = {pi: gi for pi, gi, _ in matches}
         updated = []
         for i, det in enumerate(detections):
+            center = ((det.box.x1 + det.box.x2) / 2, (det.box.y1 + det.box.y2) / 2)
             if i in match_by_new:
                 old = self._tracks[match_by_new[i]]
                 track_id = old.detection.track_id
-                vx, vy = old.vx, old.vy
+                # Age counts predictions, including the one on this refresh frame.
+                elapsed = max(1, old.age)
+                vx = (center[0] - old.observed_center[0]) / elapsed
+                vy = (center[1] - old.observed_center[1]) / elapsed
             else:
                 track_id = self._next_id
                 self._next_id += 1
                 vx, vy = 0.0, 0.0
             item = Detection(det.box, det.label, det.score, track_id, 'detector')
-            updated.append(_Track(item, vx, vy, 0, 0.0))
+            updated.append(_Track(item, center, vx, vy))
         self._tracks = updated
         self._gray = current
         self._uncertainty = 0.0

@@ -15,9 +15,10 @@ from pathlib import Path
 from statistics import mean
 
 import cv2
+import numpy as np
 
-from .artifacts import atomic_json, file_hashes, reserve_directory, start_receipt
-from .data import discover_sequences, input_fingerprint
+from .artifacts import InputSnapshot, atomic_json, file_hashes, reserve_directory, start_receipt
+from .data import discover_sequences
 from .detectors import DetectorTiming, TorchvisionDetector
 from .energy import EnergyMeter, cuda_device_uuid, summarize_energy
 from .evaluation import aggregate_evaluations, evaluate_sequence
@@ -51,7 +52,7 @@ def _source_identity() -> dict:
 
 def device_info(detector) -> dict:
     data = {'python': sys.version.split()[0], 'platform': platform.platform(),
-            'processor': platform.processor(), 'opencv': cv2.__version__,
+            'processor': platform.processor(), 'opencv': cv2.__version__, 'numpy': np.__version__,
             'detector_name': detector.name, 'device': detector.device,
             'checkpoint_hash': detector.checkpoint_hash,
             'checkpoint_description': detector.weights_description, **_source_identity()}
@@ -112,7 +113,10 @@ def _render_video(path, seq, outputs, timings, fps):
     """Render completed decisions offline. Encoding cannot affect scored frames."""
     first = _decode(seq[0])
     h, w = first.shape[:2]
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
+    # MPEG-4 can silently crop the last row or column at odd dimensions.
+    pad_h, pad_w = h % 2, w % 2
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'mp4v'), fps,
+                             (w + pad_w, h + pad_h))
     try:
         if not writer.isOpened():
             raise OSError(f'Video writer could not open {path}')
@@ -124,6 +128,9 @@ def _render_video(path, seq, outputs, timings, fps):
                 cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
             cv2.putText(display, f"frame {frame.index} | detect={row['action']} | {row['reason']}",
                         (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+            if pad_h or pad_w:
+                display = cv2.copyMakeBorder(display, 0, pad_h, 0, pad_w,
+                                             cv2.BORDER_CONSTANT, value=(0, 0, 0))
             writer.write(display)
     finally:
         writer.release()
@@ -148,6 +155,9 @@ def _run_sequence(seq, data, policy, detector, tracker_max_age, fps, paced,
         start = time.monotonic()
         available = scheduled if paced else start
         image = _decode(frame)
+        if previous is not None and image.shape[:2] != previous.shape[:2]:
+            raise ValueError(f'Frame dimensions changed in {frame.sequence} at frame {frame.index}: '
+                             f'{previous.shape[:2]} to {image.shape[:2]} (height, width)')
         decode_ms = (time.monotonic() - start) * 1000
         predict_ms = novelty_ms = novelty = association_ms = 0.0
         camera_compensated = False
@@ -248,9 +258,10 @@ def run_dataset(data: Path, out: Path, detector, policy: Policy,
                  'weights_description': detector.weights_description, 'supported_classes': classes}
         plan = config if config is not None else {}
         scoring = {'classes': classes, 'fps': fps, 'iou_threshold': iou_threshold}
+        inputs = InputSnapshot(data, sequences)
         manifest = {**env, 'schema_version': 1, 'run_id': receipt['run_id'], 'environment': env,
                     'model': model, 'dataset': str(data), 'windows': actual_windows,
-                    'input_sha256': input_fingerprint(data, sequences), 'policy': asdict(policy),
+                    'input_sha256': inputs.sha256, 'policy': asdict(policy),
                     'supported_classes': classes, 'scoring': scoring, 'fps': fps, 'paced': paced,
                     'warmup': warmup, 'save_video': save_video, 'tracker_max_age': tracker_max_age,
                     'clock': 'time.monotonic', 'origin_monotonic_s': origin, 'config': plan}
@@ -322,6 +333,7 @@ def run_dataset(data: Path, out: Path, detector, policy: Policy,
                                   'Active sequence time includes frame journaling and any pacing waits.',
                                   'Source timestamps assume a declared constant FPS.',
                                   'Scores are class-restricted pilot metrics.']}
+        inputs.verify()
         atomic_json(out / 'metrics.json', result)
         hashes = file_hashes(out)
         wall_s = time.monotonic() - origin
