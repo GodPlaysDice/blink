@@ -18,7 +18,7 @@ make verify
 make plan
 ```
 
-From a clean checkout, this installs the CPU environment, runs the tests, and exercises all five policies on generated frames. Each run is validated and rescored. The plan prints the named clips, model, and order of the first nine development runs. Synthetic output establishes software correctness. Measured VisDrone results require a qualified GPU.
+From a clean checkout, this installs the CPU environment, runs the tests, and exercises all five policies on generated frames. Each run is validated and rescored. The plan prints the named clips, model, and order of the first nine development runs. Synthetic output establishes software correctness. Measured VisDrone results require a qualified GPU. The [verification guide](docs/verification.md) describes each release check and the evidence it produces.
 
 ## Run on Google Cloud or another Linux NVIDIA host
 
@@ -55,7 +55,7 @@ See the [reproduction guide](docs/reproduction.md) for the exact commands and th
 | Evaluation | Pilot IoU-based precision/recall/F1, object identity discovery delay, never-detected events |
 | Profiling | Whole detector and dataset wall time, per-stage CPU/CUDA timing, GPU memory, measured board energy where supported, and profiler traces |
 | Outputs | Incremental frame records, timing CSV, pilot scores, input/weight fingerprints, GPU energy samples, completion receipts, live viewing and optional annotated videos |
-| Quality checks | Unit/integration tests and GitHub Actions CPU synthetic CI |
+| Quality checks | CPU and browser regressions, pretrained detector inference, package installation, locked dependency checks and VisDrone archive inspection |
 
 **Not yet complete:** real-GPU/VisDrone validation; a vetted ten-class detector checkpoint; official VisDrone AP/mAP scoring; compute-matched final results; and **P2**, the profiling-justified optimization. No robotics simulator is integrated. These are research tasks, not completed findings.
 

@@ -73,13 +73,14 @@ class FrameLog:
         # Original bundles put all timing fields in a separate CSV.
         if self.legacy_timings is None:
             path = self.run / "timings.csv"
-            self.legacy_timings = {}
             if path.is_file():
                 with path.open(encoding="utf-8", newline="") as stream:
                     lines = stream if self.legacy_complete else (
                         line for line in stream if line.endswith("\n"))
                     self.legacy_timings = {(r["sequence"], int(r["frame_index"])): r
                                            for r in csv.DictReader(lines)}
+            else:
+                self.legacy_timings = {}
         return self.legacy_timings.get((event["sequence"], event["frame_index"]), {})
 
     def _refresh(self) -> None:

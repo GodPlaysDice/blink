@@ -1,9 +1,5 @@
 import io
 import json
-import os
-import subprocess
-from http.server import ThreadingHTTPServer
-from threading import Thread
 from unittest.mock import Mock
 
 import pytest
@@ -170,8 +166,7 @@ def test_legacy_replay_joins_original_timings(tmp_path):
     assert log.image(1) == ("image/jpeg", source.read_bytes())
 
 
-@pytest.mark.skipif(not os.environ.get("BLINK_TEST_BROWSER"), reason="Set BLINK_TEST_BROWSER to a Chrome executable")
-def test_browser_renders_bookmarked_overlay(tmp_path):
+def test_browser_renders_bookmarked_overlay(tmp_path, observe_monitor):
     from blink.synthetic import generate
     data = generate(tmp_path / "data", frames=2, size=100)
     events = [write_event(i, 10, int(i == 1)) for i in (1, 2)]
@@ -184,21 +179,17 @@ def test_browser_renders_bookmarked_overlay(tmp_path):
     (run / "status.json").write_text('{"status":"complete"}')
     log = FrameLog(run, data)
     log.snapshot = Mock(wraps=log.snapshot)
-    with ThreadingHTTPServer(("127.0.0.1", 0), _handler(log)) as server:
-        worker = Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        try:
-            render = subprocess.run(
-                [os.environ["BLINK_TEST_BROWSER"], "--headless", "--no-sandbox",
-                 "--disable-gpu", "--disable-dev-shm-usage",
-                 f"--user-data-dir={tmp_path / 'browser'}", "--virtual-time-budget=5000",
-                 "--dump-dom", f"http://127.0.0.1:{server.server_port}/#at=1"],
-                capture_output=True, text=True, check=True, timeout=30,
-            )
-        finally:
-            server.shutdown()
-            worker.join()
-    assert 'aria-label="toy_drone_001 source frame 1, 1 recorded boxes"' in render.stdout
-    assert 'id="reason">Detect · initial</dd>' in render.stdout
-    assert 'id="power">Unavailable</dd>' in render.stdout
+    state = observe_monitor(log, "/#at=1", """doc => {
+      const view = doc.getElementById("view"), text = id => doc.getElementById(id).textContent;
+      const ctx = view.getContext("2d"), label = view.getAttribute("aria-label");
+      return {ready: Boolean(label), label, status: text("status"), notice: text("notice"),
+              reason: text("reason"), power: text("power"),
+              border: Array.from(ctx.getImageData(12, 30, 1, 1).data),
+              source: Array.from(ctx.getImageData(18, 30, 1, 1).data)};
+    }""")
+    assert state["label"] == "toy_drone_001 source frame 1, 1 recorded boxes"
+    assert state["reason"] == "Detect · initial" and state["power"] == "Unavailable"
+    assert state["border"] == [102, 230, 179, 255]  # Detector overlay.
+    r, g, b, a = state["source"]  # The independently decoded source JPEG inside its box.
+    assert r < 15 and g > 200 and b < 15 and a == 255
     assert log.snapshot.call_count == 2  # One state request and one image request.

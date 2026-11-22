@@ -139,6 +139,17 @@ def test_inspection_checks_unsampled_frames_and_label_alignment(tmp_path):
         verify_dataset(root)
 
 
+def test_inspection_detects_dimension_changes_inside_sequence(tmp_path):
+    import cv2
+
+    root = generate(tmp_path, frames=4, size=96)
+    seq, = discover_sequences(root)
+    image = cv2.imread(str(seq[-1].path))
+    assert cv2.imwrite(str(seq[-1].path), cv2.resize(image, (112, 96)))
+    with pytest.raises(ValueError, match='dimensions changed in toy_drone_001 at frame 4'):
+        verify_dataset(root)
+
+
 @pytest.mark.parametrize('damage', ['missing_member', 'invalid_receipt', 'unexpected_member'])
 def test_cached_archive_repairs_incomplete_extraction_inventory(tmp_path, monkeypatch, damage):
     import json

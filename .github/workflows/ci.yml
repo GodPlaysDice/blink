@@ -36,6 +36,7 @@ jobs:
           BLINK_TEST_BROWSER: /usr/bin/google-chrome
         run: |
           .venv/bin/python -m pip install 'coverage==7.10.7'
+          export COVERAGE_FILE="$RUNNER_TEMP/blink.coverage"
           .venv/bin/python -m coverage run --branch --source=blink -m pytest -q
           .venv/bin/python -m coverage report --show-missing
       - name: Static checks
@@ -120,7 +121,17 @@ jobs:
           python -m pip install --no-deps --no-build-isolation -e .
           sed -nE '/^(torch|torchvision)==/s/\+cu[0-9]+$/+cpu/p' requirements/gpu.txt > "$RUNNER_TEMP/cpu-model.txt"
           test "$(wc -l < "$RUNNER_TEMP/cpu-model.txt")" -eq 2
-          python -m pip install -r "$RUNNER_TEMP/cpu-model.txt" --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          python - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from scripts.check_lock import pins
+
+          locked = pins(Path("requirements/gpu.txt"))
+          constraints = Path(os.environ["RUNNER_TEMP"]) / "cpu-model-constraints.txt"
+          constraints.write_text("".join(f"{k}=={v}\n" for k, v in locked.items()
+                                         if k not in {"torch", "torchvision"}))
+          PYTHON
+          python -m pip install -c "$RUNNER_TEMP/cpu-model-constraints.txt" -r "$RUNNER_TEMP/cpu-model.txt" --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
           python -m pip check
       - name: Verify pretrained inference, checkpoint identity, timing and replay
         env:

@@ -2,12 +2,8 @@
 
 import io
 import json
-import os
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from html.parser import HTMLParser
-from http.server import ThreadingHTTPServer
-from threading import Event, Thread
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -147,40 +143,19 @@ def test_unknown_decision_leaves_a_gap_until_it_leaves_the_window(tmp_path):
     assert points[-1]["call_fraction"] == 0
 
 
-class ElementAttributes(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.by_id = {}
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if "id" in attrs:
-            self.by_id[attrs["id"]] = attrs
-
-
-@pytest.mark.skipif(not os.environ.get("BLINK_TEST_BROWSER"), reason="Set BLINK_TEST_BROWSER to Chrome")
-def test_browser_draws_telemetry_from_trace_alone(tmp_path):
+def test_browser_draws_telemetry_from_trace_alone(tmp_path, observe_monitor):
     # No source images or manifest are available to this second display.
     rows = [record(i, action=i % 2, power=w) for i, w in enumerate((24, 25, None, 39, 50), start=1)]
     (tmp_path / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     (tmp_path / "status.json").write_text('{"status":"complete"}')
-    with ThreadingHTTPServer(("127.0.0.1", 0), _handler(FrameLog(tmp_path))) as server:
-        worker = Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        try:
-            rendered = subprocess.run(
-                [os.environ["BLINK_TEST_BROWSER"], "--headless", "--no-sandbox", "--disable-gpu",
-                 "--disable-dev-shm-usage", f"--user-data-dir={tmp_path / 'chrome'}",
-                 "--virtual-time-budget=5000", "--dump-dom",
-                 f"http://127.0.0.1:{server.server_port}/telemetry#at=4"],
-                capture_output=True, text=True, check=True, timeout=30)
-        finally:
-            server.shutdown()
-            worker.join()
-    dom = ElementAttributes()
-    dom.feed(rendered.stdout)
-    assert dom.by_id["video-link"]["href"] == "/#at=4"
-    assert dom.by_id["power-chart"]["data-samples"] == "3"
-    assert dom.by_id["power-chart"]["data-segments"] == "2"
-    assert dom.by_id["calls-chart"]["data-samples"] == "4"
-    assert dom.by_id["latency-chart"]["data-samples"] == "4"
+    state = observe_monitor(FrameLog(tmp_path), "/telemetry#at=4", """doc => {
+      const el = id => doc.getElementById(id), power = el("power-chart").dataset;
+      return {ready: Boolean(power.segments), powerSamples: power.samples,
+              segments: power.segments, calls: el("calls-chart").dataset.samples,
+              latency: el("latency-chart").dataset.samples,
+              video: el("video-link").getAttribute("href"), status: el("status").textContent,
+              notice: el("notice").textContent};
+    }""")
+    assert state["video"] == "/#at=4"
+    assert state["powerSamples"] == "3" and state["segments"] == "2"
+    assert state["calls"] == state["latency"] == "4"

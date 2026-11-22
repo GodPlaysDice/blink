@@ -192,10 +192,16 @@ def verify_sequences(root: Path, seqs: list[list[Frame]]) -> dict:
     n_annotated = sum(len(f.annotations) for s in seqs for f in s)
     samples = []
     for seq in seqs:
+        expected_shape = None
         for frame in seq:
             img = cv2.imread(str(frame.path))
             if img is None:
                 raise ValueError(f'Unable to decode {frame.path}')
+            if expected_shape is None:
+                expected_shape = img.shape[:2]
+            elif img.shape[:2] != expected_shape:
+                raise ValueError(f'Frame dimensions changed in {frame.sequence} at frame {frame.index}: '
+                                 f'{expected_shape} to {img.shape[:2]} (height, width)')
             if frame is seq[0] and len(samples) < 3:
                 samples.append({'sequence': frame.sequence, 'shape': list(img.shape),
                                 'first_frame_gt': len(frame.annotations)})
