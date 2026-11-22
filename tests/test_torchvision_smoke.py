@@ -53,7 +53,12 @@ def test_pretrained_cpu_detector_pipeline_and_replay(tmp_path, architecture, fra
     assert metrics['gpu_detector_ms_per_frame'] == 0
     assert metrics['energy']['status'] == 'unavailable'
     assert metrics['energy']['joules_per_frame'] is None
-    assert manifest['environment']['device'] == 'cpu'
+    env = manifest['environment']
+    assert env['device'] == 'cpu'
+    assert env['torch_threads'] == torch.get_num_threads()
+    assert env['torch_interop_threads'] == torch.get_num_interop_threads()
+    assert env['float32_matmul_precision'] == torch.get_float32_matmul_precision()
+    assert env['opencv_threads'] == cv2.getNumThreads()
     assert manifest['model']['architecture'] == architecture
     filename = Path(urlparse(getattr(detection, weight_enum).COCO_V1.url).path).name
     digest = sha256(Path(torch.hub.get_dir()) / 'checkpoints' / filename)

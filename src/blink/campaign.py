@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import mean
 from uuid import uuid4
 
-from .artifacts import atomic_json, read_bundle, reserve_directory
+from .artifacts import atomic_json, read_bundle, require_unprofiled, reserve_directory
 from .detectors import TorchvisionDetector, ToyDetector
 from .policies import Policy
 
@@ -52,7 +52,10 @@ def _run(config, data, out, detector, policy, group, *, qualification=False):
 # These define the device/build where a real qualification remains valid.
 _ENV_KEYS = ('device', 'gpu_name', 'gpu_uuid', 'gpu_driver', 'cuda_version', 'torch',
              'torchvision', 'python', 'numpy', 'opencv', 'platform', 'processor', 'git_commit',
-             'git_dirty', 'source_sha256', 'checkpoint_hash')
+             'git_dirty', 'source_sha256', 'checkpoint_hash', 'opencv_threads', 'torch_threads',
+             'torch_interop_threads', 'float32_matmul_precision', 'gpu_compute_capability',
+             'gpu_multiprocessors', 'gpu_total_memory_bytes', 'cudnn_version',
+             'cudnn_benchmark', 'cudnn_deterministic')
 
 
 def _hardware_identity(env):
@@ -67,6 +70,7 @@ def _require_release_source(env: dict) -> None:
 
 def _qualification_report(path: Path, bundle) -> dict:
     metrics, manifest, receipt = bundle
+    require_unprofiled(manifest)
     env = metrics['environment']
     _require_release_source(env)
     if (metrics['policy']['name'] != 'full' or metrics['frames'] != 30 or metrics['detector_calls'] != 30
@@ -201,6 +205,7 @@ def _row(path, m):
 
 def _comparison_input(path):
     metrics, manifest, _ = read_bundle(path)
+    require_unprofiled(manifest)
     return metrics, _identity(manifest)
 
 

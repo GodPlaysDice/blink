@@ -237,3 +237,54 @@ def test_preexisting_default_weights_are_verified_before_loading(tmp_path):
     target.write_bytes(b'changed weights')
     with pytest.raises(ValueError, match='SHA-256'):
         _builtin_weight_digest(torch, weights)
+
+
+def test_diagnostic_ranges_cover_only_the_active_sequence(tmp_path):
+    from collections import Counter
+    from contextlib import contextmanager
+
+    from blink.artifacts import read_bundle
+    from blink.campaign import _qualification_report, analyze
+
+    events = []
+
+    class Profiler:
+        @contextmanager
+        def capture(self):
+            events.append('capture')
+            try:
+                yield
+            finally:
+                events.append('stop')
+
+        @contextmanager
+        def span(self, name):
+            events.append(name)
+            yield
+
+        def step(self):
+            events.append('step')
+
+    class Detector(ToyDetector):
+        def warmup(self, image, repetitions):
+            events.append('warmup')
+            super().warmup(image, repetitions)
+
+    data = generate(tmp_path / 'data', frames=8, size=96)
+    out = tmp_path / 'diagnostic'
+    policy = Policy('frame_diff', novelty_threshold=1.0, max_refresh=3)
+    run_dataset(data, out, Detector(), policy, warmup=2, limit_frames=5, profiler=Profiler())
+    metrics, manifest, receipt = read_bundle(out)
+    assert metrics['profiled'] is manifest['profiled'] is True
+    assert events[:2] == ['warmup', 'capture'] and events[-1] == 'stop'
+    calls = metrics['detector_calls']
+    assert 0 < calls < 5
+    assert Counter(events[2:-1]) == {
+        'blink.frame.decode': 5, 'blink.frame.gate': 5, 'blink.frame.journal': 5, 'step': 5,
+        'blink.frame.predict': 4, 'blink.frame.novelty': 4,
+        'blink.frame.detect': calls, 'blink.frame.association': calls,
+    }
+    with pytest.raises(ValueError, match='Profiled runs'):
+        analyze([out], tmp_path / 'comparison.csv')
+    with pytest.raises(ValueError, match='Profiled runs'):
+        _qualification_report(out, (metrics, manifest, receipt))

@@ -79,6 +79,12 @@ def file_hashes(out: Path) -> dict[str, str]:
             for p in sorted(out.rglob('*')) if p.is_file() and p != out / 'status.json'}
 
 
+def require_unprofiled(manifest: dict) -> None:
+    """Existing bundles without this marker predate diagnostic pipeline capture."""
+    if manifest.get('profiled', False) is not False:
+        raise ValueError('Profiled runs contain diagnostic timings; use an unprofiled run for benchmark measurements')
+
+
 def validate_bundle(directory: str | Path) -> dict:
     """Reject partial, corrupted, or misaligned runs before scoring and comparison."""
     metrics, _, _ = read_bundle(directory)
@@ -107,7 +113,9 @@ def read_bundle(directory: str | Path) -> tuple[dict, dict, dict]:
         run_id = receipt['run_id']
         if not run_id or run_id != manifest['run_id'] or run_id != metrics['run_id']:
             raise ValueError(f'Run identity mismatch in {out}')
-        if any(manifest[k] != metrics[k] for k in ('dataset', 'policy', 'environment', 'scoring')):
+        profiled = manifest.get('profiled', False)
+        if (type(profiled) is not bool or metrics.get('profiled', False) is not profiled
+                or any(manifest[k] != metrics[k] for k in ('dataset', 'policy', 'environment', 'scoring'))):
             raise ValueError(f'Manifest and metrics disagree in {out}')
         required = {'frames.jsonl', 'timings.csv', 'manifest.json', 'metrics.json'}
         required.update('predictions_visdrone/' + w['sequence'] + '.txt'

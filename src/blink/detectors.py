@@ -1,6 +1,7 @@
 """Detector adapters with explicit CPU wall and completed CUDA timing."""
 from __future__ import annotations
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import io
 from pathlib import Path
@@ -152,18 +153,33 @@ class TorchvisionDetector:
             self.torch.cuda.reset_peak_memory_stats()
 
     def detect(self, frame: np.ndarray) -> tuple[list[Detection], DetectorTiming]:
-        call_started = perf_counter()
-        torch = self.torch
-        st = call_started
+        return self._detect(frame, self._preprocess, self._to_device, self._forward, self._postprocess)
+
+    def profiled_detect(self, profiler):
+        """Bind diagnostic ranges once for the sequence being traced."""
+        from .instrumentation import bind_stage
+
+        transfer = self._to_device
+        if self.device == 'cuda':
+            transfer = bind_stage(profiler, 'blink.detector.h2d', transfer)
+        return partial(self._detect,
+                       preprocess=bind_stage(profiler, 'blink.detector.preprocess', self._preprocess),
+                       transfer=transfer,
+                       forward=bind_stage(profiler, 'blink.detector.forward', self._forward),
+                       postprocess=bind_stage(profiler, 'blink.detector.post', self._postprocess))
+
+    def _preprocess(self, frame):
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        tensor = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
-        prep = (perf_counter() - st) * 1000
-        st = perf_counter()
+        return self.torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
+
+    def _to_device(self, tensor):
         tensor = tensor.to(self.device, non_blocking=False)
         if self.device == 'cuda':
-            torch.cuda.synchronize()  # complete H2D before timing inference
-        h2d = (perf_counter() - st) * 1000
-        st = perf_counter()
+            self.torch.cuda.synchronize()  # complete H2D before timing inference
+        return tensor
+
+    def _forward(self, tensor):
+        torch = self.torch
         with torch.inference_mode():
             if self.device == 'cuda':
                 start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -176,8 +192,9 @@ class TorchvisionDetector:
                 cuda_ms = float(start.elapsed_time(end))
             else:
                 cuda_ms = 0.0
-        wall = (perf_counter() - st) * 1000
-        st = perf_counter()
+        return output, cuda_ms
+
+    def _postprocess(self, output, frame):
         boxes = output['boxes'].detach().cpu().numpy()
         labels = output['labels'].detach().cpu().numpy()
         scores = output['scores'].detach().cpu().numpy()
@@ -192,9 +209,25 @@ class TorchvisionDetector:
                 continue
             if (b := b.clipped(frame.shape[1], frame.shape[0])) is not None:
                 detections.append(Detection(b, c, float(score)))
-        post = (perf_counter() - st) * 1000
+        return detections
+
+    def _detect(self, frame, preprocess, transfer, forward, postprocess):
+        started = perf_counter()
+        tensor = preprocess(frame)
+        prepared = perf_counter()
+        tensor = transfer(tensor)
+        transferred = perf_counter()
+        output, cuda_ms = forward(tensor)
+        inferred = perf_counter()
+        detections = postprocess(output, frame)
+        converted = perf_counter()
         if self.device == 'cuda':
             self.peak_memory_bytes = max(self.peak_memory_bytes,
-                                         int(torch.cuda.max_memory_allocated()))
-        return detections, DetectorTiming(prep, h2d, cuda_ms, wall, post,
-                                         (perf_counter() - call_started) * 1000)
+                                         int(self.torch.cuda.max_memory_allocated()))
+        timing = DetectorTiming(preprocess_ms=(prepared - started) * 1000,
+                                h2d_ms=(transferred - prepared) * 1000,
+                                detector_cuda_ms=cuda_ms,
+                                detector_wall_ms=(inferred - transferred) * 1000,
+                                post_ms=(converted - inferred) * 1000,
+                                detect_call_ms=(perf_counter() - started) * 1000)
+        return detections, timing

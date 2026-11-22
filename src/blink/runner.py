@@ -21,6 +21,7 @@ from .artifacts import InputSnapshot, atomic_json, file_hashes, reserve_director
 from .data import discover_sequences
 from .detectors import DetectorTiming, TorchvisionDetector
 from .energy import EnergyMeter, cuda_device_uuid, summarize_energy
+from .instrumentation import bind_stage
 from .evaluation import aggregate_evaluations, evaluate_sequence
 from .policies import Policy, novelty_score
 from .tracking import SceneTracker
@@ -54,11 +55,15 @@ def _source_identity() -> dict:
 def device_info(detector) -> dict:
     data = {'python': sys.version.split()[0], 'platform': platform.platform(),
             'processor': platform.processor(), 'opencv': cv2.__version__, 'numpy': np.__version__,
+            'opencv_threads': cv2.getNumThreads(),
             'detector_name': detector.name, 'device': detector.device,
             'checkpoint_hash': detector.checkpoint_hash,
             'checkpoint_description': detector.weights_description, **_source_identity()}
     if isinstance(detector, TorchvisionDetector):
-        data['torch'] = detector.torch.__version__
+        torch = detector.torch
+        data.update(torch=torch.__version__, torch_threads=torch.get_num_threads(),
+                    torch_interop_threads=torch.get_num_interop_threads(),
+                    float32_matmul_precision=torch.get_float32_matmul_precision())
         import torchvision
         data['torchvision'] = torchvision.__version__
         if detector.device == 'cuda':
@@ -69,7 +74,13 @@ def device_info(detector) -> dict:
             except (OSError, RuntimeError, ValueError, AttributeError):
                 uuid = None
             data.update(cuda_version=detector.torch.version.cuda, gpu_name=props.name,
-                        gpu_uuid=uuid, gpu_driver=None)
+                        gpu_uuid=uuid, gpu_driver=None,
+                        gpu_compute_capability=f'{props.major}.{props.minor}',
+                        gpu_multiprocessors=props.multi_processor_count,
+                        gpu_total_memory_bytes=props.total_memory,
+                        cudnn_version=torch.backends.cudnn.version(),
+                        cudnn_benchmark=torch.backends.cudnn.benchmark,
+                        cudnn_deterministic=torch.backends.cudnn.deterministic)
             try:
                 output = subprocess.check_output(
                     # Use the system driver utility with a fixed read-only query.
@@ -138,9 +149,35 @@ def _render_video(path, seq, outputs, timings, fps):
         writer.release()
 
 
+def _journal_frame(data, frame, row, dets, events, csv_stream, csv_writer):
+    event = {'sequence': frame.sequence, 'frame_index': frame.index,
+             'frame_path': frame.path.relative_to(data).as_posix(), 'timing': row,
+             'objects': [{'box': d.box.xyxy(), 'label': d.label, 'score': d.score,
+                          'track_id': d.track_id, 'source': d.source} for d in dets]}
+    if csv_writer is None:
+        csv_writer = csv.DictWriter(csv_stream, fieldnames=list(row))
+        csv_writer.writeheader()
+    csv_writer.writerow(row)
+    events.write(json.dumps(event, separators=(',', ':'), allow_nan=False) + '\n')
+    # A killed run retains all completed records. A live reader can follow
+    # frames.jsonl without polling the model or mutating pipeline state.
+    csv_stream.flush()
+    events.flush()
+    return csv_writer
+
+
 def _run_sequence(seq, data, policy, detector, tracker_max_age, fps, paced,
-                  origin, events, csv_stream, csv_writer, meter):
+                  origin, events, csv_stream, csv_writer, meter, profiler=None):
     tracker = SceneTracker(max_age=tracker_max_age)
+    decode = bind_stage(profiler, 'blink.frame.decode', _decode)
+    predict = bind_stage(profiler, 'blink.frame.predict', tracker.predict)
+    novelty_fn = bind_stage(profiler, 'blink.frame.novelty', novelty_score)
+    decide = bind_stage(profiler, 'blink.frame.gate', policy.decide)
+    detect = (detector.profiled_detect(profiler)
+              if profiler is not None and isinstance(detector, TorchvisionDetector) else detector.detect)
+    detect = bind_stage(profiler, 'blink.frame.detect', detect)
+    observe = bind_stage(profiler, 'blink.frame.association', tracker.observe)
+    journal = bind_stage(profiler, 'blink.frame.journal', _journal_frame)
     latest_detector_step = 0
     previous = None
     predictions = {}
@@ -156,7 +193,7 @@ def _run_sequence(seq, data, policy, detector, tracker_max_age, fps, paced,
                 time.sleep(pause)
         start = time.monotonic()
         available = scheduled if paced else start
-        image = _decode(frame)
+        image = decode(frame)
         if previous is not None and image.shape[:2] != previous.shape[:2]:
             raise ValueError(f'Frame dimensions changed in {frame.sequence} at frame {frame.index}: '
                              f'{previous.shape[:2]} to {image.shape[:2]} (height, width)')
@@ -166,25 +203,25 @@ def _run_sequence(seq, data, policy, detector, tracker_max_age, fps, paced,
         propagated = []
         if step > 1 and policy.name != 'full':
             ts = time.monotonic()
-            propagated = tracker.predict(image)
+            propagated = predict(image)
             predict_ms = (time.monotonic() - ts) * 1000
             if policy.needs_novelty:
-                novelty, novelty_ms, camera_compensated = novelty_score(
+                novelty, novelty_ms, camera_compensated = novelty_fn(
                     previous, image, policy.compensate_camera)
         ts = time.monotonic()
         age = step - latest_detector_step
         uncertainty = tracker.uncertainty
-        run_detector, reason = policy.decide(step, age, novelty, uncertainty)
+        run_detector, reason = decide(step, age, novelty, uncertainty)
         gate_ms = (time.monotonic() - ts) * 1000 + novelty_ms
         measures = DetectorTiming()
         if run_detector:
             ts = time.monotonic()
-            dets, measures = detector.detect(image)
+            dets, measures = detect(image)
             # External clock covers the complete call, including returned Python boxes.
             detect_call_ms = (time.monotonic() - ts) * 1000
             if policy.name != 'full':
                 ts = time.monotonic()
-                dets = tracker.observe(image, dets)
+                dets = observe(image, dets)
                 association_ms = (time.monotonic() - ts) * 1000
             latest_detector_step = step
         else:
@@ -209,19 +246,9 @@ def _run_sequence(seq, data, policy, detector, tracker_max_age, fps, paced,
                'latency_ms': latency_ms, 'deadline_missed': int(paced and latency_ms > 1000 / fps),
                'objects': len(dets), 'power_w': meter.latest_power_w}
         timings.append(row)
-        event = {'sequence': frame.sequence, 'frame_index': frame.index,
-                 'frame_path': frame.path.relative_to(data).as_posix(), 'timing': row,
-                 'objects': [{'box': d.box.xyxy(), 'label': d.label, 'score': d.score,
-                              'track_id': d.track_id, 'source': d.source} for d in dets]}
-        if csv_writer is None:
-            csv_writer = csv.DictWriter(csv_stream, fieldnames=list(row))
-            csv_writer.writeheader()
-        csv_writer.writerow(row)
-        events.write(json.dumps(event, separators=(',', ':'), allow_nan=False) + '\n')
-        # A killed run retains all completed records. A live reader can follow
-        # frames.jsonl without polling the model or mutating pipeline state.
-        csv_stream.flush()
-        events.flush()
+        csv_writer = journal(data, frame, row, dets, events, csv_stream, csv_writer)
+        if profiler is not None:
+            profiler.step()
     active_wall = time.monotonic() - seq_start
     energy = meter.stop(sequence=seq[0].sequence, frames=len(seq))
     return predictions, timings, csv_writer, active_wall, energy
@@ -232,7 +259,7 @@ def run_dataset(data: Path, out: Path, detector, policy: Policy,
                 fps: float = 15.0, paced: bool = False, warmup: int = 2,
                 save_video: bool = False, *, windows=None, tracker_max_age: int = 16,
                 config: dict | None = None, energy_meter=None,
-                iou_threshold: float = 0.5) -> dict:
+                iou_threshold: float = 0.5, profiler=None) -> dict:
     """Run once. The outer clock includes setup, scoring, export and all artifact writes.
 
     status.json is the timing receipt, written immediately after the measured
@@ -248,6 +275,8 @@ def run_dataset(data: Path, out: Path, detector, policy: Policy,
     receipt = start_receipt(out)
     try:
         sequences = discover_sequences(data, limit_sequences, limit_frames, windows=windows)
+        if profiler is not None and len(sequences) != 1:
+            raise ValueError('Select exactly one sequence per diagnostic trace')
         actual_windows = [{'sequence': s[0].sequence, 'start': s[0].index, 'end': s[-1].index}
                           for s in sequences]
         env = device_info(detector)
@@ -262,7 +291,7 @@ def run_dataset(data: Path, out: Path, detector, policy: Policy,
         scoring = {'classes': classes, 'fps': fps, 'iou_threshold': iou_threshold}
         inputs = InputSnapshot(data, sequences)
         manifest = {**env, 'schema_version': 1, 'run_id': receipt['run_id'], 'environment': env,
-                    'model': model, 'dataset': str(data), 'windows': actual_windows,
+                    'profiled': profiler is not None, 'model': model, 'dataset': str(data), 'windows': actual_windows,
                     'input_sha256': inputs.sha256, 'policy': asdict(policy),
                     'supported_classes': classes, 'scoring': scoring, 'fps': fps, 'paced': paced,
                     'warmup': warmup, 'save_video': save_video, 'tracker_max_age': tracker_max_age,
@@ -285,9 +314,10 @@ def run_dataset(data: Path, out: Path, detector, policy: Policy,
         with meter_context as meter, (out / 'frames.jsonl').open('x', encoding='utf-8') as events, (
                 out / 'timings.csv').open('x', encoding='utf-8', newline='') as csv_stream:
             for seq in sequences:
-                preds, rows, csv_writer, seconds, interval = _run_sequence(
-                    seq, data, policy, detector, tracker_max_age, fps, paced,
-                    origin, events, csv_stream, csv_writer, meter)
+                with profiler.capture() if profiler is not None else nullcontext():
+                    preds, rows, csv_writer, seconds, interval = _run_sequence(
+                        seq, data, policy, detector, tracker_max_age, fps, paced,
+                        origin, events, csv_stream, csv_writer, meter, profiler)
                 active_wall += seconds
                 intervals.append(interval)
                 all_timings.extend(rows)
@@ -311,6 +341,7 @@ def run_dataset(data: Path, out: Path, detector, policy: Policy,
             return mean(r[key] for r in all_timings)
 
         result = {'run_id': receipt['run_id'], 'run_dir': str(out), 'policy': asdict(policy),
+                  'profiled': profiler is not None,
                   'dataset': str(data), 'scoring': scoring, 'frames': n, 'sequences': len(sequences),
                   'detector_calls': len(refresh), 'call_fraction': len(refresh) / n,
                   'warmup_calls': warmup, 'warmup_wall_s': warm_wall,

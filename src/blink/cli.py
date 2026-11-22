@@ -93,6 +93,8 @@ def make_parser() -> argparse.ArgumentParser:
         if name == 'run':
             cmd.add_argument('--policy', choices=['full','fixed','frame_diff',
                                                  'uncertainty','predictive'], default=argparse.SUPPRESS)
+    perf = sub.add_parser('performance', help='Report stage costs from a completed unprofiled run')
+    perf.add_argument('run_dir', type=Path)
     analyze = sub.add_parser('analyze', help='Aggregate run summaries into a comparison CSV')
     analyze.add_argument('directories', nargs='+', type=Path)
     analyze.add_argument('--out', type=Path, default=Path('runs/comparison.csv'))
@@ -106,6 +108,13 @@ def make_parser() -> argparse.ArgumentParser:
     prof.add_argument('--arch', choices=['mobile320','resnet50fpnv2'], default='mobile320')
     prof.add_argument('--device', choices=['auto','cuda','cpu'], default='auto')
     prof.add_argument('--checkpoint')
+    pipeline = sub.add_parser('profile-pipeline', help='Trace a policy on a configured development clip')
+    pipeline.add_argument('--config', type=Path, help='Experiment YAML. Defaults to the reference config')
+    pipeline.add_argument('--data', type=Path, default=Path('data/visdrone/val'))
+    pipeline.add_argument('--out', type=Path, default=Path('runs/profile-pipeline'))
+    pipeline.add_argument('--policy', default='full', help='Policy name in the experiment config')
+    pipeline.add_argument('--frames', type=int, default=24,
+                          help='Maximum frames to trace from the first development window')
     return parser
 
 
@@ -353,12 +362,20 @@ def main(argv: list[str] | None = None) -> None:
         elif args.command == 'watch':
             from .watch import run_watch
             result = run_watch(args)
+        elif args.command == 'performance':
+            from .performance import performance_report
+            result = performance_report(args.run_dir)
         elif args.command == 'analyze':
             from .campaign import analyze
             result = analyze(args.directories, args.out, matched_gpu=args.matched_gpu,
                              tolerance=args.tolerance)
         elif args.command == 'profile':
             result = _profile(args)
+        elif args.command == 'profile-pipeline':
+            from .config import load_config
+            from .profiling import profile_pipeline
+            config = load_config(args.config or _reference_config())
+            result = profile_pipeline(config, args.data, args.out, args.policy, args.frames)
         else:
             parser.error(f'Unknown action {args.command}')
         _json(result)

@@ -20,6 +20,8 @@ make plan
 
 From a clean checkout, this installs the CPU environment, runs the tests, and exercises all five policies on generated frames. Each run is validated and rescored. The plan prints the named clips, model, and order of the first nine development runs. Synthetic output establishes software correctness. Measured VisDrone results require a qualified GPU. The [verification guide](docs/verification.md) describes each release check and the evidence it produces.
 
+After qualification, `blink performance RUN_DIRECTORY` reports where each policy spends time. `blink profile-pipeline` captures the same decision loop across multiple frames. See the [GPU profiling procedure](docs/performance.md) for commands and measurement boundaries.
+
 ## Run on Google Cloud or another Linux NVIDIA host
 
 ```bash
