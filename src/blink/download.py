@@ -1,53 +1,119 @@
-"""Explicit, opt-in official VisDrone VID downloads via gdown.
-
-Large archives are not bundled in Git. Source archives are Google Drive links
-published by https://github.com/VisDrone/VisDrone-Dataset .
-"""
+"""Verify the official VisDrone ZIP before publishing an extracted dataset."""
 from __future__ import annotations
-import json
-import shutil
-import zipfile
-from pathlib import Path
-from .data import sha256
 
+import hashlib
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+import zipfile
+
+from .data import resolve_visdrone_root, sha256
+
+# Drive IDs from https://github.com/VisDrone/VisDrone-Dataset . The independent
+# SHA-256 reference is the archive mirror at the following immutable revision:
+# https://huggingface.co/datasets/AndriiDemk/visDrone_copy/tree/1468f1a
 VID_IDS = {
     'train': '1NSNapZQHar22OYzQYuXCugA3QlMndzvw',
     'val': '1xuG7Z3IhVfGGKMe3Yj6RnrFHqo_d2a1B',
     'test-dev': '1-BEq--FcjshTF1UwUabby_LHhYj41os5',
 }
+ARCHIVE_SHA256 = {
+    'train': '3d7ddd2216524c5a12dcb55cee5bedf99f4625f7093bbf446072f40b8d9c1ea6',
+    'val': '0e1b44481ad701cec088089ab9630b957b2bf247a759c62eba1bec9a887d3865',
+    'test-dev': '5026e6b7565557d9479d890f20a8e34b9c936a80fa8075f345f3df2c8ef6e64a',
+}
+
+
+def _extract(archive_path: Path, stage: Path, digest: str) -> None:
+    stage.mkdir()
+    hashes = {}
+    with zipfile.ZipFile(archive_path) as archive:
+        for item in archive.infolist():
+            target = (stage / item.filename).resolve()
+            if not target.is_relative_to(stage) or target == stage:
+                raise ValueError(f'Unsafe ZIP member: {item.filename}')
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            file_hash = hashlib.sha256()
+            # Reading through EOF also checks the ZIP member's CRC.
+            with archive.open(item) as src, target.open('xb') as dst:
+                for chunk in iter(lambda: src.read(1024 * 1024), b''):
+                    dst.write(chunk)
+                    file_hash.update(chunk)
+            hashes[target] = file_hash.hexdigest()
+    root = resolve_visdrone_root(stage)
+    files = {p.relative_to(root).as_posix(): h for p, h in hashes.items()
+             if p.is_relative_to(root) and p.relative_to(root).parts[0] in ('sequences', 'annotations')}
+    if not files:
+        raise ValueError('Archive contains no VID sequences or annotations')
+    (root / '.blink-extraction.json').write_text(json.dumps({'archive_sha256': digest,
+        'files': files}, sort_keys=True) + '\n')
+
+
+def _acquire_zip(path: Path, stage: Path, split: str, expected: str) -> None:
+    if path.is_file():
+        if sha256(path) == expected:
+            return
+        bad = path.with_name(f'{path.name}.invalid-{uuid4().hex[:8]}')
+        path.rename(bad)
+    try:
+        import gdown
+    except ImportError as exc:
+        raise RuntimeError(f'Place the official archive at {path}, or install the research extra.') from exc
+    temporary = stage / 'download.zip'
+    result = gdown.download(id=VID_IDS[split], output=str(temporary), quiet=False)
+    if not result or not temporary.is_file():
+        raise RuntimeError(f'Download failed. Supply the official archive at {path} and retry.')
+    actual = sha256(temporary)
+    if actual != expected:
+        bad = path.with_name(f'{path.name}.invalid-{uuid4().hex[:8]}')
+        temporary.rename(bad)
+        raise ValueError(f'Archive SHA-256 mismatch: {actual}, expected {expected}. Preserved at {bad}')
+    os.replace(temporary, path)
 
 
 def download(split: str, directory: Path, extract: bool = True) -> dict:
     if split not in VID_IDS:
-        raise ValueError(f'Unknown split {split}; choose {", ".join(VID_IDS)}')
-    try:
-        import gdown
-    except ImportError as exc:
-        raise RuntimeError('Run `pip install -e ".[research]"` to install gdown') from exc
-    directory = Path(directory).expanduser()
+        raise ValueError(f'Unknown split {split}; choose {list(VID_IDS)}')
+    directory = Path(directory).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f'VisDrone2019-VID-{split}.zip'
-    url = f'https://drive.google.com/uc?id={VID_IDS[split]}'
-    if not path.exists():
-        result = gdown.download(id=VID_IDS[split], output=str(path), quiet=False,
-                                fuzzy=True)
-        if not result or not path.exists():
-            raise RuntimeError('Download failed (Google Drive quota / permissions possible). '
-                               f'Use the official URL manually: {url}')
-    with zipfile.ZipFile(path) as archive:
-        if archive.testzip() is not None:
-            raise ValueError(f'ZIP CRC failure in {path}')
+    expected = ARCHIVE_SHA256[split]
+    result = {'split': split, 'archive': str(path), 'sha256': expected,
+              'source': f'https://drive.google.com/uc?id={VID_IDS[split]}', 'extracted': extract,
+              'annotation_format': 'VisDrone2019-VID video 10-column labels'}
+    # GCP/Linux and the local macOS bench both support this advisory lock. It is
+    # released on process exit, including a killed download.
+    import fcntl
+    with (directory / f'.{split}.lock').open('a') as lock, TemporaryDirectory(dir=directory) as scratch:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stage = Path(scratch)
+        _acquire_zip(path, stage, split, expected)
         if extract:
             destination = directory / split
-            destination.mkdir(exist_ok=True)
-            for member in archive.infolist():
-                target = (destination / member.filename).resolve()
-                if not target.is_relative_to(destination.resolve()):
-                    raise ValueError(f'Unsafe ZIP member path {member.filename}')
-            archive.extractall(destination)
-    digest = sha256(path)
-    result = {'split': split, 'archive': str(path.resolve()), 'sha256': digest,
-              'source': url, 'extracted': extract,
-              'annotation_format': 'VisDrone2019-VID video 10-column labels'}
-    (directory / f'{split}-manifest.json').write_text(json.dumps(result, indent=2) + '\n')
+            valid = False
+            if destination.exists():
+                try:
+                    root = resolve_visdrone_root(destination)
+                    receipt = json.loads((root / '.blink-extraction.json').read_text())
+                    valid = (receipt['archive_sha256'] == expected and bool(receipt['files'])
+                             and all((root / name).is_file() and sha256(root / name) == value
+                                     for name, value in receipt['files'].items()))
+                except (ValueError, KeyError, OSError):
+                    valid = False
+            if not valid:
+                _extract(path, stage / 'extracted', expected)
+                if destination.exists():
+                    # Preserve manually extracted or damaged data for inspection.
+                    backup = directory / f'{split}.previous-{uuid4().hex[:8]}'
+                    destination.rename(backup)
+                    result['previous_extraction'] = str(backup)
+                os.replace(stage / 'extracted', destination)
+        tmp_receipt = stage / 'receipt.json'
+        tmp_receipt.write_text(json.dumps(result, indent=2) + '\n')
+        os.replace(tmp_receipt, directory / f'{split}-manifest.json')
     return result

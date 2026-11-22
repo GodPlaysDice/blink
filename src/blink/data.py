@@ -1,6 +1,8 @@
 """VisDrone2019-VID data reader; NEVER use GT in policy or tracking decisions."""
 from __future__ import annotations
 import hashlib
+import json
+import re
 from collections import defaultdict
 from pathlib import Path
 import cv2
@@ -55,38 +57,92 @@ def resolve_visdrone_root(root: str | Path) -> Path:
     return matches[0].parent
 
 
-def discover_sequences(root: Path, limit_sequences: int = 0,
-                       limit_frames: int = 0) -> list[list[Frame]]:
+def validate_window(window: dict) -> tuple[str, int, int]:
+    if not isinstance(window, dict) or set(window) != {'sequence', 'start', 'end'}:
+        raise ValueError('Each window requires sequence, start and end')
+    name = window['sequence']
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
+        raise ValueError(f'Invalid sequence name {name!r}')
+    start, end = window['start'], window['end']
+    if type(start) is not int or type(end) is not int or not 1 <= start <= end:
+        raise ValueError(f'Invalid inclusive frame window for {name}: {start}..{end}')
+    return name, start, end
+
+
+def discover_sequences(root: Path, limit_sequences: int = 0, limit_frames: int = 0,
+                       *, windows: list[dict] | None = None) -> list[list[Frame]]:
     root = resolve_visdrone_root(root)
-    subdirs = sorted(p for p in (root / 'sequences').iterdir() if p.is_dir())
-    if limit_sequences:
-        subdirs = subdirs[:limit_sequences]
-    if not subdirs:
-        raise ValueError(f'No sequence directories in {root}/sequences')
-    sequences: list[list[Frame]] = []
-    for seq in subdirs:
-        frames = sorted((p for p in seq.iterdir()
-                         if p.suffix.lower() in {'.jpg', '.jpeg', '.png'}))
-        if not frames:
-            raise ValueError(f'No frames found in {seq}')
-        if limit_frames:
-            frames = frames[:limit_frames]
-        annotations_path = root / 'annotations' / f'{seq.name}.txt'
-        if not annotations_path.exists():
-            raise FileNotFoundError(f'Missing annotation file: {annotations_path}')
-        labels = parse_annotation_file(annotations_path)
-        # Standard VisDrone VID sequences use ordered 1-based img0000001.jpg etc.
-        # Check numeric name suffix when present instead of blindly relying on position.
-        sequence = []
-        for pos, path in enumerate(frames, 1):
-            digits = ''.join(ch for ch in path.stem if ch.isdigit())
-            index = int(digits) if digits else pos
-            if index != pos:
-                raise ValueError(f'{path}: unexpected sequence index {index} (expected {pos}); '
-                                 'check frame names and gaps before benchmarking')
-            sequence.append(Frame(seq.name, index, path, labels.get(index, ())))
-        sequences.append(sequence)
+    if limit_sequences < 0 or limit_frames < 0:
+        raise ValueError('Sequence and frame limits must be nonnegative')
+    if windows is None:
+        subdirs = sorted(p for p in (root / 'sequences').iterdir() if p.is_dir())
+        if limit_sequences:
+            subdirs = subdirs[:limit_sequences]
+        selection = [(p.name, 1, None) for p in subdirs]
+    else:
+        if limit_sequences or limit_frames:
+            raise ValueError('A named window cannot be combined with a prefix limit')
+        selection = [validate_window(window) for window in windows]
+        if len({item[0] for item in selection}) != len(selection):
+            raise ValueError('Each sequence must occur only once per run')
+    if not selection:
+        raise ValueError(f'No sequences selected under {root}/sequences')
+
+    sequences = []
+    for name, start, end in selection:
+        directory = root / 'sequences' / name
+        images = sorted(p for p in directory.iterdir()
+                        if p.is_file() and p.suffix.lower() in {'.jpg', '.jpeg', '.png'})
+        if not images:
+            raise ValueError(f'No frames in {directory}')
+        indexed = {}
+        for pos, path in enumerate(images, 1):
+            suffix = re.search(r'(\d+)$', path.stem)
+            index = int(suffix.group()) if suffix else pos
+            if index in indexed or index < 1:
+                raise ValueError(f'Duplicate or nonpositive source frame ID {index} in {directory}')
+            indexed[index] = path
+        if end is None:
+            end = min(limit_frames, max(indexed)) if limit_frames else max(indexed)
+        annotations = parse_annotation_file(root / 'annotations' / f'{name}.txt')
+        frames = []
+        for index in range(start, end + 1):
+            if index not in indexed:
+                raise ValueError(f'Missing source frame {index} in {directory}')
+            frames.append(Frame(name, index, indexed[index], annotations.get(index, ())))
+        sequences.append(frames)
     return sequences
+
+
+def window_inventory(root: Path, window: dict, class_ids) -> dict:
+    """Describe observable entrants using scored annotations before a development run."""
+    frames = discover_sequences(root, windows=[window])[0]
+    first_seen = {}
+    for frame in frames:
+        for annotation in frame.annotations:
+            if (annotation.score > 0 and annotation.target_id >= 0
+                    and annotation.detection.label in class_ids):
+                first_seen.setdefault((annotation.detection.label, annotation.target_id), frame.index)
+    entrants = [index for index in first_seen.values() if index > frames[0].index]
+    return {**window, 'frames': len(frames), 'eligible_tracks': len(first_seen),
+            'new_after_start': len(entrants), 'first_new_frame': min(entrants, default=None)}
+
+
+def input_fingerprint(root: Path, sequences: list[list[Frame]]) -> str:
+    """Hash names, order, annotation bytes and selected images independently of mount path."""
+    root = resolve_visdrone_root(root)
+    receipt_file = root / '.blink-extraction.json'
+    receipt = json.loads(receipt_file.read_text())['files'] if receipt_file.is_file() else None
+    digest = hashlib.sha256()
+    for frames in sequences:
+        annotation = root / 'annotations' / f'{frames[0].sequence}.txt'
+        for path in [annotation, *(frame.path for frame in frames)]:
+            relative = path.relative_to(root).as_posix()
+            file_hash = sha256(path)
+            if receipt is not None and receipt.get(relative) != file_hash:
+                raise ValueError(f'Extracted input differs from the archive receipt: {relative}')
+            digest.update(relative.encode('utf-8') + b'\x00' + bytes.fromhex(file_hash))
+    return digest.hexdigest()
 
 
 def verify_dataset(root: Path, limit_sequences: int = 0) -> dict:

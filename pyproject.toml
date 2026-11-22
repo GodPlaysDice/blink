@@ -10,7 +10,7 @@ requires-python = ">=3.10,<3.14"
 dependencies = ["numpy>=1.26,<3", "opencv-python-headless>=4.8,<5", "PyYAML>=6,<7"]
 
 [project.optional-dependencies]
-research = ["torch>=2.4,<3", "torchvision>=0.19,<1", "matplotlib>=3.7,<4", "gdown>=5.2,<6"]
+research = ["torch>=2.4,<3", "torchvision>=0.19,<1", "matplotlib>=3.7,<4", "gdown>=5.2,<6", "nvidia-ml-py>=12,<14"]
 test = ["pytest>=8,<10"]
 
 [project.scripts]
@@ -18,6 +18,9 @@ blink = "blink.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+blink = ["watch.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

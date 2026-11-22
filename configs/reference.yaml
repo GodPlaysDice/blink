@@ -1,29 +1,39 @@
 experiment: visdrone_vid_coco_pilot
-scope: restricted_coco_overlap_only
-primary_dataset: VisDrone2019-VID
-split: val
 model:
   backend: torchvision
   architecture: mobile320
-  weights: COCO_DEFAULT
+  weights: COCO_V1
   device: cuda
   precision: fp32
   score_threshold: 0.40
   evaluated_visdrone_ids: [3, 4, 6, 9, 10]
-  mapping_warning: "NO official 10-class VisDrone mAP claim; person categories deliberately excluded"
+
+# Named windows in the VisDrone2019-VID validation release. Bounds are inclusive.
+# Qualification is a development subset. Keep the held-out sequence sealed during tuning.
+windows:
+  qualification:
+    - {sequence: uav0000137_00458_v, start: 1, end: 30}
+  development:
+    - {sequence: uav0000137_00458_v, start: 1, end: 180}
+  heldout:
+    - {sequence: uav0000182_00000_v, start: 1, end: 180}
+run:
+  warmup: 3
+  fps: 15.0
+  paced: false
+  tracker_max_age: 24
 policies:
-  - full
-  - fixed
-  - frame_diff
-  - uncertainty
-  - predictive
-experimental_design:
-  sequence_disjoint_splits: true
-  warmup_frames: 3
-  initial_fixed_intervals: [2, 4, 8, 16]
-  detector_call_budgets: [0.25, 0.5, 0.75]
-  event_iou_threshold: 0.5
-  latency_tail: 0.95
-  compare_actual_gpu_ms: true
-  separate_offline_and_paced_modes: true
-  tune_thresholds_on_dev_only: true
+  - {name: full}
+  - {name: fixed, interval: 4}
+  - {name: frame_diff, novelty_threshold: 0.04, max_refresh: 12}
+  - {name: uncertainty, uncertainty_threshold: 0.60, max_refresh: 12}
+  - {name: predictive, novelty_threshold: 0.04, uncertainty_threshold: 0.60, max_refresh: 12}
+comparison:
+  policies: [full, fixed, predictive]
+  repeats: 3
+  # Relative difference in measured GPU-forward milliseconds per input frame.
+  gpu_match_tolerance: 0.05
+sweep:
+  intervals: [2, 4, 8, 16]
+  novelty_thresholds: [0.02, 0.04, 0.08]
+  uncertainty_thresholds: [0.25, 0.60, 1.0]
