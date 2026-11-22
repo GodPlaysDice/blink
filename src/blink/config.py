@@ -53,7 +53,8 @@ def load_config(path: str | Path) -> dict:
     """Read one complete benchmark configuration. All ranges use source frame IDs."""
     path = Path(path)
     try:
-        cfg = yaml.load(path.read_text(encoding='utf-8'), Loader=_ConfigLoader)
+        # _ConfigLoader inherits SafeLoader and adds duplicate-key checks only.
+        cfg = yaml.load(path.read_text(encoding='utf-8'), Loader=_ConfigLoader)  # noqa: S506
     except yaml.YAMLError as exc:
         raise ValueError(f'Malformed YAML in {path}: {exc}') from exc
     return validate_config(cfg, path)

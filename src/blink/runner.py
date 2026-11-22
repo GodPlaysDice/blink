@@ -37,7 +37,8 @@ def _source_identity() -> dict:
     # A non-editable install can be nested inside an unrelated checkout.
     # Only attach its Git revision when Git tracks this exact runner.
     def git(*args):
-        return subprocess.check_output(['git', '-C', str(module_root), *args], text=True,
+        # Git comes from the experiment environment. Each argument is supplied by this module.
+        return subprocess.check_output(['git', '-C', str(module_root), *args], text=True,  # noqa: S603, S607
                                        stderr=subprocess.DEVNULL).strip()
     try:
         git('ls-files', '--error-unmatch', 'runner.py')
@@ -71,7 +72,8 @@ def device_info(detector) -> dict:
                         gpu_uuid=uuid, gpu_driver=None)
             try:
                 output = subprocess.check_output(
-                    ['nvidia-smi', '--query-gpu=uuid,driver_version', '--format=csv,noheader'],
+                    # Use the system driver utility with a fixed read-only query.
+                    ['nvidia-smi', '--query-gpu=uuid,driver_version', '--format=csv,noheader'],  # noqa: S607
                     text=True, stderr=subprocess.DEVNULL, timeout=5)
                 rows = list(csv.reader(output.splitlines(), skipinitialspace=True))
                 if rows:

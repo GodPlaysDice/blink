@@ -76,7 +76,7 @@ class TorchvisionDetector:
     """
     def __init__(self, device: str = 'auto', architecture: str = 'mobile320',
                  checkpoint: str | None = None, score_threshold: float = 0.40,
-                 precision: str = 'fp32'):
+                 precision: str = 'fp32', *, checkpoint_sha256: str | None = None):
         import torch
         self.torch = torch
         self.device = ('cuda' if torch.cuda.is_available() else 'cpu') if device == 'auto' else device
@@ -102,6 +102,8 @@ class TorchvisionDetector:
         else:
             raise ValueError('architecture must be mobile320 or resnet50fpnv2')
         if checkpoint is None:
+            if checkpoint_sha256 is not None:
+                raise ValueError('A pinned checkpoint SHA-256 requires a custom checkpoint')
             weights = W.COCO_V1
             self.checkpoint_hash = _builtin_weight_digest(torch, weights)
             self.model = builder(weights=weights, progress=True)
@@ -112,11 +114,12 @@ class TorchvisionDetector:
             ckpt_path = Path(checkpoint)
             if not ckpt_path.exists():
                 raise FileNotFoundError(ckpt_path)
-            self.model = builder(weights=None, weights_backbone=None, num_classes=11)
             # The recorded digest must identify the exact bytes deserialized,
             # even when a training job publishes a new checkpoint at this path.
             with io.BytesIO(ckpt_path.read_bytes()) as snapshot:
                 self.checkpoint_hash = hashlib.sha256(snapshot.getbuffer()).hexdigest()
+                if checkpoint_sha256 is not None and self.checkpoint_hash != checkpoint_sha256:
+                    raise ValueError('Detector checkpoint differs from pinned SHA-256')
                 try:
                     state = torch.load(snapshot, map_location='cpu', weights_only=True)
                 except Exception as exc:
@@ -126,6 +129,7 @@ class TorchvisionDetector:
                 state = state['state_dict']
             if isinstance(state, dict) and 'model' in state and isinstance(state['model'], dict):
                 state = state['model']
+            self.model = builder(weights=None, weights_backbone=None, num_classes=11)
             self.model.load_state_dict(state, strict=True)
             self.weights_description = 'user-supplied VisDrone 10-class checkpoint; provenance unverified'
             self.supported_classes = tuple(VISDRONE_CLASSES)

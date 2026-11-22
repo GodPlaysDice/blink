@@ -43,6 +43,7 @@ jobs:
         run: |
           python -m pip install 'ruff==0.14.14'
           ruff check .
+          ruff check src/blink scripts --select S
           for script in scripts/*.sh; do bash -n "$script"; done
       - name: Verify and replay the complete release fixture
         run: |
@@ -86,13 +87,17 @@ jobs:
           PY
 
   gpu-dependency-resolution:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12']
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python }}
       - name: Resolve the target CUDA wheels on Linux
         run: |
           python -m pip install "$(sed -n '/^pip==/p' requirements/cpu.txt)"

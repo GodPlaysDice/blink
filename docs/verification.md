@@ -6,10 +6,10 @@ Use the GitHub Actions runs attached to the commit you plan to deploy. The bench
 | --- | --- |
 | Core pipeline | Linux runs the pinned environment on Python 3.11 and 3.12. The suite exercises timing, detection scheduling, propagation, quality scoring, energy interval arithmetic, campaign pairing and incomplete runs. Headless Chrome opens both monitors and checks the recorded frame and telemetry. |
 | Package | CI installs the wheel in a fresh environment and launches the nine-run plan outside the checkout. It verifies both monitor resources. Compatibility jobs exercise Python 3.10 and 3.13 on Linux and the pinned CPU setup on macOS. |
-| Detector | On Linux CPU, CI downloads published TorchVision weights, verifies checkpoint identity and executes native inference. It compares frame records with the model output and independently rescores saved predictions. |
+| Detector | On Linux CPU, CI downloads published MobileNet and ResNet weights, verifies checkpoint identity and executes native inference. A generated 11-label state dictionary checks strict loading and VisDrone class IDs. It compares frame records with the model output and independently rescores saved predictions. |
 | Dataset | Changes to ingestion or configuration trigger a download of the official validation ZIP. CI verifies its SHA-256, decodes the frames, reconciles the extraction receipt and checks every configured frame window. |
 | Dependencies | CI compares every package/version pair in the Linux CUDA lock against a fresh pip resolver report. It checks the locked public Python package versions against PyPI's published advisory records and fails on an active record or an incomplete query. This check covers the Python package advisory database. The host image and driver have their own patch life cycles. |
-| Code and reproducibility | Ruff checks all Python files. Bash parses the setup scripts. Coverage reports list exercised and missed lines and branches per package module. The five-policy fixture validates, replays and rescores run bundles. |
+| Code and reproducibility | Ruff checks all Python files and runs security rules on shipped Python code and scripts. Bash parses the setup scripts. Coverage reports list exercised and missed lines and branches per package module. The five-policy fixture validates, replays and rescores run bundles. |
 
 ## Reproduce a release check
 

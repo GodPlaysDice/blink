@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -111,7 +112,7 @@ def test_missing_sensor_and_signed_savings():
     assert _energy_savings(legacy, base) is None
 
 
-def test_qualification_checks_each_cuda_event(tmp_path, monkeypatch):
+def test_qualification_checks_each_cuda_event(tmp_path):
     import blink.campaign as campaign
 
     env = {'device': 'cuda', 'detector_name': 'torchvision-mobile320', 'gpu_name': 'test',
@@ -120,14 +121,17 @@ def test_qualification_checks_each_cuda_event(tmp_path, monkeypatch):
     metrics = {'policy': {'name': 'full'}, 'detector_calls': 30, 'frames': 30, 'environment': env,
                'energy': {'status': 'unavailable', 'reason': 'test sensor unsupported'}}
     manifest = {'warmup': 3, 'paced': False, 'save_video': False, 'input_sha256': 'test-input'}
-    monkeypatch.setattr(campaign, 'validate_bundle', lambda _: metrics)
-    monkeypatch.setattr(campaign, '_read_manifest', lambda _: manifest)
     timings = tmp_path / 'timings.csv'
     timings.write_text('action,detector_cuda_ms\n' + '1,1.1\n' * 30)
-    assert campaign._qualification_report(tmp_path)['energy_status'] == 'unavailable'
+    hashes = {'timings.csv': hashlib.sha256(timings.read_bytes()).hexdigest()}
+    bundle = metrics, manifest, {'files_sha256': hashes}
+    assert campaign._qualification_report(tmp_path, bundle)['energy_status'] == 'unavailable'
     timings.write_text('action,detector_cuda_ms\n' + '1,1.1\n' * 29 + '1,0\n')
+    with pytest.raises(ValueError, match='validated completion receipt'):
+        campaign._qualification_report(tmp_path, bundle)
+    hashes['timings.csv'] = hashlib.sha256(timings.read_bytes()).hexdigest()
     with pytest.raises(ValueError, match='30 timed'):
-        campaign._qualification_report(tmp_path)
+        campaign._qualification_report(tmp_path, bundle)
 
 
 def test_equal_compute_analysis_uses_measured_ms_per_input_frame(tmp_path, monkeypatch):
@@ -137,22 +141,25 @@ def test_equal_compute_analysis_uses_measured_ms_per_input_frame(tmp_path, monke
     manifests = dict(windows=[], warmup=0, save_video=False, paced=False, fps=15, model={},
                      scoring={}, input_sha256='abc', supported_classes=[4], tracker_max_age=16,
                      environment={'device': 'cuda', 'gpu_uuid': 'GPU-test'})
-    record = {'run_id': 'first', 'policy': {'name': 'fixed'}, 'frames': 100,
+    record = {'run_id': 'first', 'run_dir': str(first), 'policy': {'name': 'fixed'}, 'frames': 100,
               'gpu_detector_ms_per_frame': 1.0}
     records = {first: record, second: deepcopy(record)}
     records[second]['run_id'] = 'second'
+    records[second]['run_dir'] = str(second)
     records[second]['gpu_detector_ms_per_frame'] = 1.04
-    monkeypatch.setattr(campaign, 'validate_bundle', lambda p: records[p])
-    monkeypatch.setattr(campaign, '_read_manifest', lambda _: manifests)
+    monkeypatch.setattr(campaign, 'read_bundle', lambda p: (records[p], manifests, {}))
     monkeypatch.setattr(campaign, '_row', lambda p, m: {'run': str(p)})
-    assert campaign._paired_rows([first, second], True, .05)[0]['matched_gpu']
+    def evaluate_pair():
+        return campaign.analyze([first, second], tmp_path / 'pairs.csv', matched_gpu=True)
+
+    assert evaluate_pair()['matched_gpu']
     records[second]['gpu_detector_ms_per_frame'] = 1.06
     with pytest.raises(ValueError, match='tolerance'):
-        campaign._paired_rows([first, second], True, .05)
+        evaluate_pair()
     records[second]['gpu_detector_ms_per_frame'] = 1.0
     manifests['environment']['gpu_uuid'] = None
     with pytest.raises(ValueError, match='measured GPU'):
-        campaign._paired_rows([first, second], True, .05)
+        evaluate_pair()
 
 
 def test_first_measurement_must_match_qualification(tmp_path, monkeypatch):
@@ -181,9 +188,9 @@ def test_qualification_follows_checkpoint_bytes_across_mounts(tmp_path, monkeypa
     config['model'].update(checkpoint='/new/model.pt', sha256='b' * 64)
     previous = dict(config['model'], checkpoint='/old/model.pt')
     env = {'device': 'cuda', 'checkpoint_hash': 'b' * 64}
-    monkeypatch.setattr(campaign, '_qualification_report', lambda _: {
+    monkeypatch.setattr(campaign, '_qualification_report', lambda path, bundle: {
         'environment': campaign._hardware_identity(env), 'input_sha256': 'data'})
-    monkeypatch.setattr(campaign, '_read_manifest', lambda _: {'config': {'model': previous}})
+    monkeypatch.setattr(campaign, 'read_bundle', lambda _: ({}, {'config': {'model': previous}}, {}))
     monkeypatch.setattr(runner, 'device_info', lambda _: env)
     monkeypatch.setattr(data_module, 'discover_sequences', lambda *args, **kwargs: [])
     monkeypatch.setattr(data_module, 'input_fingerprint', lambda *args: 'data')
@@ -191,6 +198,32 @@ def test_qualification_follows_checkpoint_bytes_across_mounts(tmp_path, monkeypa
     previous['score_threshold'] = .9
     with pytest.raises(ValueError, match='different detector settings'):
         campaign._validate_qualification(tmp_path, config, tmp_path, None)
+
+
+def test_analysis_uses_the_manifest_from_its_validated_snapshot(tmp_path, monkeypatch):
+    import blink.campaign as campaign
+
+    data = generate(tmp_path / 'frames', frames=8, size=160)
+    config = fixture_config()
+    config['comparison'].update(policies=['full', 'fixed'], repeats=1)
+    study = compare(config, data, tmp_path / 'study')
+    paths = [Path(study['run_dir']) / p for p in study['completed_runs']]
+    original = campaign.read_bundle
+    reads = []
+
+    def change_after_validation(path):
+        bundle = original(path)
+        reads.append(path)
+        if path == paths[1]:
+            file = path / 'manifest.json'
+            file.write_text(json.dumps(dict(bundle[1], input_sha256='changed-after-read')))
+        return bundle
+
+    monkeypatch.setattr(campaign, 'read_bundle', change_after_validation)
+    assert analyze(paths, tmp_path / 'pairs.csv')['rows'] == 2
+    assert reads == paths
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        analyze(paths, tmp_path / 'changed.csv')
 
 
 @pytest.mark.parametrize('commit,dirty', [(None, False), ('a' * 40, True), ('a' * 40, None)])

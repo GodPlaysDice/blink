@@ -1,10 +1,12 @@
 import hashlib
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from blink.detectors import TorchvisionDetector
+from blink.campaign import qualify
 
 
 @pytest.mark.parametrize('score_cutoff', [0.0, 0.01, 0.05, 0.4])
@@ -33,9 +35,33 @@ def test_custom_checkpoint_identity_and_native_score_cutoff(monkeypatch, tmp_pat
     monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(load=load))
     monkeypatch.setitem(sys.modules, 'torchvision.models.detection', SimpleNamespace(
         fasterrcnn_mobilenet_v3_large_320_fpn=builder, FasterRCNN_MobileNet_V3_Large_320_FPN_Weights=None))
-    detector = TorchvisionDetector(device='cpu', checkpoint=str(published), score_threshold=score_cutoff)
-    assert detector.checkpoint_hash == hashlib.sha256(b'checkpoint A').hexdigest()
+    expected = hashlib.sha256(b'checkpoint A').hexdigest()
+    detector = TorchvisionDetector(device='cpu', checkpoint=str(published), score_threshold=score_cutoff,
+                                   checkpoint_sha256=expected)
+    assert detector.checkpoint_hash == expected
     # The ROI heads use strict greater-than, while Blink accepts equality.
     assert model.roi_heads.score_thresh < detector.threshold
     if score_cutoff > 0.05:
         assert model.roi_heads.score_thresh == 0.05
+
+
+def test_pinned_checkpoint_mismatch_stops_before_loading_or_allocating(monkeypatch, tmp_path):
+    checkpoint = tmp_path / 'model.pth'
+    checkpoint.write_bytes(b'new checkpoint')
+    load, builder = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(
+        load=load, cuda=SimpleNamespace(is_available=lambda: True)))
+    monkeypatch.setitem(sys.modules, 'torchvision.models.detection', SimpleNamespace(
+        fasterrcnn_mobilenet_v3_large_320_fpn=builder, FasterRCNN_MobileNet_V3_Large_320_FPN_Weights=None))
+    config = {
+        'model': {'backend': 'torchvision', 'architecture': 'mobile320', 'device': 'cuda', 'precision': 'fp32',
+                  'score_threshold': 0.4, 'checkpoint': str(checkpoint), 'evaluated_visdrone_ids': list(range(1, 11)),
+                  'sha256': hashlib.sha256(b'expected checkpoint').hexdigest()},
+        'windows': {'qualification': [{'sequence': 'test', 'start': 1, 'end': 30}]},
+    }
+    out = tmp_path / 'run'
+    with pytest.raises(ValueError, match='differs from pinned SHA-256'):
+        qualify(config, tmp_path / 'data', out)
+    load.assert_not_called()
+    builder.assert_not_called()
+    assert not out.exists()

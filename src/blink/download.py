@@ -103,7 +103,8 @@ def _acquire_zip(path: Path, stage: Path, split: str, expected: str) -> str:
         source = ('https://huggingface.co/datasets/AndriiDemk/visDrone_copy/resolve/'
                   f'1468f1aa5d6748ddf27c7514c4e25214ba2d0a50/{path.name}')
         try:
-            with urlopen(source, timeout=60) as response, temporary.open('wb') as output:
+            # The mirror is a fixed HTTPS URL and the split is enumerated before download.
+            with urlopen(source, timeout=60) as response, temporary.open('wb') as output:  # noqa: S310
                 shutil.copyfileobj(response, output, length=1024 * 1024)
         except OSError as exc:
             raise RuntimeError(f'Download failed via Drive ({drive_error}) and archive mirror ({exc}). '

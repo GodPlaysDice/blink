@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import csv
-import json
+import hashlib
+import io
 import math
 import os
 import re
@@ -11,7 +12,7 @@ from pathlib import Path
 from statistics import mean
 from uuid import uuid4
 
-from .artifacts import atomic_json, reserve_directory, validate_bundle
+from .artifacts import atomic_json, read_bundle, reserve_directory
 from .detectors import TorchvisionDetector, ToyDetector
 from .policies import Policy
 
@@ -23,19 +24,12 @@ def detector_from_config(config: dict):
     elif model['backend'] == 'torchvision':
         detector = TorchvisionDetector(device=model['device'], architecture=model['architecture'],
                                        precision=model['precision'], score_threshold=model['score_threshold'],
-                                       checkpoint=model.get('checkpoint'))
+                                       checkpoint=model.get('checkpoint'), checkpoint_sha256=model.get('sha256'))
     else:
         raise ValueError(f"Unknown detector backend: {model['backend']}")
     if sorted(detector.supported_classes) != sorted(model['evaluated_visdrone_ids']):
         raise ValueError('Detector class map disagrees with experiment config')
-    expected = model.get('sha256')
-    if expected and detector.checkpoint_hash != expected:
-        raise ValueError('Detector checkpoint differs from pinned SHA-256')
     return detector
-
-
-def _read_manifest(path: Path) -> dict:
-    return json.loads((path / 'manifest.json').read_text())
 
 
 def _positive(value) -> bool:
@@ -71,16 +65,19 @@ def _require_release_source(env: dict) -> None:
         raise ValueError('GPU qualification requires an identifiable Git commit and clean benchmark source')
 
 
-def _qualification_report(path: Path) -> dict:
-    metrics = validate_bundle(path)
-    manifest = _read_manifest(path)
+def _qualification_report(path: Path, bundle) -> dict:
+    metrics, manifest, receipt = bundle
     env = metrics['environment']
     _require_release_source(env)
-    with (path / 'timings.csv').open(newline='') as handle:
-        rows = list(csv.DictReader(handle))
     if (metrics['policy']['name'] != 'full' or metrics['frames'] != 30 or metrics['detector_calls'] != 30
-            or manifest['warmup'] != 3 or manifest['paced'] or manifest['save_video'] or len(rows) != 30
-            or any(r['action'] != '1' or not _positive(float(r['detector_cuda_ms'])) for r in rows)):
+            or manifest['warmup'] != 3 or manifest['paced'] or manifest['save_video']):
+        raise ValueError('Qualification needs 3 warm-ups and 30 timed full-detector CUDA calls')
+    timing_bytes = (path / 'timings.csv').read_bytes()
+    if hashlib.sha256(timing_bytes).hexdigest() != receipt['files_sha256']['timings.csv']:
+        raise ValueError('Qualification timings differ from validated completion receipt')
+    rows = list(csv.DictReader(io.StringIO(timing_bytes.decode('utf-8'))))
+    if len(rows) != 30 or any(r['action'] != '1' or not _positive(float(r['detector_cuda_ms']))
+                              for r in rows):
         raise ValueError('Qualification needs 3 warm-ups and 30 timed full-detector CUDA calls')
     if (env['device'] != 'cuda' or not env['detector_name'].startswith('torchvision-')
             or not env.get('gpu_name') or not env.get('gpu_uuid') or not env.get('gpu_driver')):
@@ -106,7 +103,7 @@ def qualify(config: dict, data: Path, out: Path, detector_factory=None) -> dict:
     _require_release_source(device_info(detector))
     result = _run(config, data, out, detector, Policy('full'), 'qualification', qualification=True)
     path = Path(result['run_dir'])
-    report = _qualification_report(path)
+    report = _qualification_report(path, read_bundle(path))
     atomic_json(path / 'qualification.json', report)
     return report
 
@@ -117,13 +114,14 @@ def _validate_qualification(path: Path, config, data, detector):
     path = Path(path)
     if path.name == 'qualification.json':
         path = path.parent
-    report = _qualification_report(path)
+    bundle = read_bundle(path)
+    report = _qualification_report(path, bundle)
     if report['environment'] != _hardware_identity(device_info(detector)):
         raise ValueError('Qualification belongs to a different device, checkpoint, or software build')
     frames = discover_sequences(Path(data), windows=config['windows']['qualification'])
     if report['input_sha256'] != input_fingerprint(Path(data), frames):
         raise ValueError('Qualification belongs to different input data')
-    manifest = _read_manifest(path)
+    _, manifest, _ = bundle
     # Device and checkpoint bytes were checked above. Identical weights may
     # have moved between the qualification and the campaign.
     previous_model = dict(manifest['config']['model'])
@@ -201,30 +199,34 @@ def _row(path, m):
     return row
 
 
-def _paired_rows(paths, matched_gpu, tolerance):
+def _comparison_input(path):
+    metrics, manifest, _ = read_bundle(path)
+    return metrics, _identity(manifest)
+
+
+def _paired_rows(inputs, matched_gpu, tolerance):
     if not math.isfinite(tolerance) or not 0 <= tolerance < 1:
         raise ValueError('GPU time match tolerance must be in [0, 1)')
-    if not paths or len({Path(p).resolve() for p in paths}) != len(paths):
+    if not inputs:
         raise ValueError('Provide a nonempty list of distinct run bundles')
-    inputs = [(Path(p), validate_bundle(Path(p))) for p in paths]
-    if len({metrics['run_id'] for _, metrics in inputs}) != len(inputs):
+    if len({metrics['run_id'] for metrics, _ in inputs}) != len(inputs):
         raise ValueError('Repeated run identity: copies of one run are the same observation')
-    reference = _identity(_read_manifest(inputs[0][0]))
-    for path, m in inputs:
-        current = _identity(_read_manifest(path))
+    first, reference = inputs[0]
+    for m, current in inputs:
         differences = [k for k in reference if reference[k] != current[k]]
-        if differences or m['frames'] != inputs[0][1]['frames']:
+        if differences or m['frames'] != first['frames']:
+            path = m['run_dir']
             raise ValueError(f'Incompatible run {path}: {", ".join(differences) or "frame count"}')
     if matched_gpu:
-        times = [m['gpu_detector_ms_per_frame'] for _, m in inputs]
+        times = [m['gpu_detector_ms_per_frame'] for m, _ in inputs]
         if (len(times) < 2 or reference['environment']['device'] != 'cuda'
                 or not reference['environment']['gpu_uuid']
                 or any(not _positive(t) for t in times) or max(times) > min(times) * (1 + tolerance)):
             raise ValueError('Runs do not satisfy the declared measured GPU ms/frame tolerance')
-    baselines = [m for _, m in inputs if m['policy']['name'] == 'full']
+    baselines = [m for m, _ in inputs if m['policy']['name'] == 'full']
     rows = []
-    for path, m in inputs:
-        row = _row(path, m)
+    for m, _ in inputs:
+        row = _row(Path(m['run_dir']), m)
         row['gpu_energy_savings_pct_vs_full'] = (_energy_savings(baselines[0]['energy'], m['energy'])
                                                   if len(baselines) == 1 else None)
         if len(baselines) == 1:
@@ -253,7 +255,10 @@ def _write_csv(out: Path, rows):
 
 
 def analyze(paths, out: Path, *, matched_gpu=False, tolerance=0.05) -> dict:
-    rows = _paired_rows(list(paths), matched_gpu, tolerance)
+    paths = [Path(p).resolve() for p in paths]
+    if len(set(paths)) != len(paths):
+        raise ValueError('Provide a nonempty list of distinct run bundles')
+    rows = _paired_rows([_comparison_input(p) for p in paths], matched_gpu, tolerance)
     _write_csv(out, rows)
     return {'saved': str(Path(out).resolve()), 'rows': len(rows), 'matched_gpu': matched_gpu,
             'tolerance': tolerance, 'scoring': 'class-restricted pilot IoU'}
@@ -287,22 +292,23 @@ def compare(config: dict, data: Path, out: Path, *, dry_run=False, group='develo
         rows = []
         reference = None
         for block in plan['schedule']:
-            paths = []
+            inputs = []
             for name in block['order']:
                 path = directory / f"repeat-{block['repeat']:02d}" / name
                 metrics = _run(config, data, path, detector, policies[name], group)
                 path = Path(metrics['run_dir'])
-                identity = _identity(_read_manifest(path))
+                measurement = _comparison_input(path)
+                _, identity = measurement
                 if ('qualification' in receipt
                         and identity['environment'] != receipt['qualification']['environment']):
                     raise ValueError('Measured run environment differs from its GPU qualification')
                 if reference is not None and identity != reference:
                     raise ValueError('Experiment inputs, software, or hardware changed between runs')
                 reference = identity
-                paths.append(path)
+                inputs.append(measurement)
                 receipt['completed_runs'].append(str(path.relative_to(directory.resolve())))
                 atomic_json(directory / 'campaign.json', receipt)
-            for row in _paired_rows(paths, False, plan['gpu_match_tolerance']):
+            for row in _paired_rows(inputs, False, plan['gpu_match_tolerance']):
                 row['run'] = str(Path(row['run']).relative_to(directory))
                 rows.append(dict(repeat=block['repeat'], **row))
         _write_csv(directory / 'comparison.csv', rows)
