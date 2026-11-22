@@ -1,0 +1,79 @@
+name: VisDrone data integrity
+
+on:
+  pull_request:
+    paths: &data_paths
+      - '.github/workflows/data.yml'
+      - 'configs/**'
+      - 'src/blink/data.py'
+      - 'src/blink/download.py'
+      - 'src/blink/config.py'
+      - 'src/blink/cli.py'
+      - 'src/blink/types.py'
+      - 'requirements/cpu.txt'
+      - 'pyproject.toml'
+  push:
+    branches: [main]
+    paths: *data_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validation-split:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Install the pinned CPU environment
+        run: |
+          python -m pip install --only-binary=:all: -r requirements/cpu.txt
+          python -m pip install --no-deps --no-build-isolation .
+          python -m pip check
+      - name: Download and inspect every validation frame
+        run: |
+          blink download --split val --dir "$RUNNER_TEMP/visdrone"
+          blink inspect --data "$RUNNER_TEMP/visdrone/val" --out "$RUNNER_TEMP/inspection" --preview-count 0
+      - name: Verify the archive receipt and reference windows
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from blink.config import load_config
+          from blink.data import discover_sequences, resolve_visdrone_root
+          from blink.download import ARCHIVE_SHA256
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          split = temp / 'visdrone'
+          root = resolve_visdrone_root(split / 'val')
+          manifest = json.loads((split / 'val-manifest.json').read_text())
+          receipt = json.loads((root / '.blink-extraction.json').read_text())
+          report = json.loads((temp / 'inspection/dataset_report.json').read_text())
+          assert manifest['split'] == 'val' and manifest['extracted']
+          assert receipt['archive_sha256'] == manifest['sha256'] == ARCHIVE_SHA256['val']
+          image_count = sum(
+              name.startswith('sequences/') and Path(name).suffix.lower() in {'.jpg', '.jpeg', '.png'}
+              for name in receipt['files']
+          )
+          sequence_count = sum(
+              name.startswith('annotations/') and name.endswith('.txt') for name in receipt['files']
+          )
+          assert image_count == report['frames'] > 0, (image_count, report)
+          assert sequence_count == report['sequences'] > 0, (sequence_count, report)
+          assert report['annotations'] > 0
+          print(f"Verified {sequence_count} sequences, {image_count} frames, "
+                f"{report['annotations']} annotations; input SHA-256 {report['input_sha256']}")
+
+          for group, windows in load_config('configs/reference.yaml')['windows'].items():
+              for window, frames in zip(windows, discover_sequences(root, windows=windows), strict=True):
+                  assert [frame.index for frame in frames] == list(range(window['start'], window['end'] + 1))
+                  assert all(frame.sequence == window['sequence'] for frame in frames)
+                  print(f"{group}: {window['sequence']}, frames {window['start']}–{window['end']} "
+                        f"({len(frames)} present)")
+          PY
