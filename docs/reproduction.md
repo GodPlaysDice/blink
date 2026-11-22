@@ -36,10 +36,21 @@ The `sweep` command evaluates the development calibration grid. For an equal-com
 
 ## Watch and independently check a run
 
-In another terminal on the VM, run these commands with the path to one policy's run directory. To open the visual monitor on your laptop, forward port 8765 through your usual SSH or GCP IAP connection, then open `http://127.0.0.1:8765`.
+In another terminal on the VM, start the viewer for one policy's run directory. Forward port 8765 through your usual SSH or GCP IAP connection. Both monitors share that port.
 
 ```bash
 .venv/bin/blink watch RUN_DIRECTORY
+```
+
+Open `http://127.0.0.1:8765/` for annotated video. Select **Open telemetry monitor** to open `http://127.0.0.1:8765/telemetry` on a second screen. Both windows follow the latest complete frame independently. To inspect the same moment, pause on a frame and use the link to the other view. Use `#at=7` on either URL to reopen the seventh recorded frame.
+
+The telemetry plots show up to 120 recorded frames of the selected sequence. Detector-call percentage and p95 latency each use a trailing window of up to 30 frames. GPU power shows the latest recorded sensor reading for each frame. Several frames can share one reading, and unavailable readings leave gaps. GPU joules and savings are computed separately over the scored run.
+
+For a short first run, start `.venv/bin/blink watch runs/qualify --wait` before launching `make qualify` in another terminal. On a retry, choose an unused path for both commands. For example, start `blink watch runs/qualify-02 --wait` and then launch `blink qualify --out runs/qualify-02` using the same environment. The monitor leaves the path free for the runner to create.
+
+Use the following commands to check a saved run.
+
+```bash
 .venv/bin/blink watch RUN_DIRECTORY --once --at 7
 .venv/bin/blink validate RUN_DIRECTORY
 .venv/bin/blink rescore RUN_DIRECTORY --data data/visdrone/val

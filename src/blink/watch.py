@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import sys
+from collections import deque
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 
 WINDOW = 30
+HISTORY = 120
 
 
 def _read_json(path: Path) -> dict:
@@ -23,20 +26,35 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
-@dataclass(frozen=True)
+def _reading(value) -> float | None:
+    """Optional measurements also appear as strings or empty cells in legacy CSV."""
+    try:
+        reading = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return reading if math.isfinite(reading) and reading >= 0 else None
+
+
+@dataclass(frozen=True, slots=True)
 class _Entry:
     offset: int
     sequence: str
+    frame_index: int
+    action: int | None
     latency_ms: float | None
+    power_w: float | None
     calls: int | None
+    p95_latency_ms: float | None
+    window_frames: int
+    call_fraction: float | None
 
 
 class FrameLog:
     """Index complete lines once. Store offsets so boxes stay on disk during replay."""
 
-    def __init__(self, run: Path, data: Path | None = None):
+    def __init__(self, run: Path, data: Path | None = None, *, wait: bool = False):
         self.run = Path(run)
-        if not self.run.is_dir():
+        if not self.run.is_dir() and (not wait or self.run.exists()):
             raise FileNotFoundError(f"Run directory does not exist: {self.run}")
         self.data = Path(data).resolve() if data is not None else None
         self.trace = self.run / "frames.jsonl"
@@ -44,6 +62,7 @@ class FrameLog:
         self.next_offset = 0
         self.lock = Lock()
         self.legacy_timings: dict[tuple[str, int], dict] | None = None
+        self.recent: deque[tuple[int | None, float | None]] = deque(maxlen=WINDOW)
 
     def _timing(self, event: dict) -> dict:
         if "timing" in event:
@@ -70,46 +89,77 @@ class FrameLog:
                     break  # A later poll can consume the writer's complete line.
                 event = json.loads(line)
                 timing = self._timing(event)
-                prior_calls = self.entries[-1].calls if self.entries else 0
-                action = timing.get("action")
+                previous = self.entries[-1] if self.entries else None
+                if previous is not None and previous.sequence != event["sequence"]:
+                    self.recent.clear()
+                prior_calls = previous.calls if previous else 0
+                raw_action = _reading(timing.get("action"))
+                action = int(raw_action) if raw_action in (0, 1) else None
                 calls = None if action is None or prior_calls is None else prior_calls + int(action)
-                latency = timing.get("latency_ms")
-                self.entries.append(_Entry(offset, event["sequence"],
-                                           float(latency) if latency is not None else None, calls))
+                latency = _reading(timing.get("latency_ms"))
+                self.recent.append((action, latency))
+                actions = [a for a, _ in self.recent if a is not None]
+                call_fraction = sum(actions) / len(self.recent) if len(actions) == len(self.recent) else None
+                latencies = sorted(ms for _, ms in self.recent if ms is not None)
+                p95 = None
+                if latencies:
+                    rank = .95 * (len(latencies) - 1)
+                    lo, hi = math.floor(rank), math.ceil(rank)
+                    p95 = latencies[lo] + (latencies[hi] - latencies[lo]) * (rank - lo)
+                self.entries.append(_Entry(
+                    offset, event["sequence"], event["frame_index"], action, latency,
+                    _reading(timing.get("power_w")), calls, p95, len(latencies),
+                    call_fraction))
                 self.next_offset = stream.tell()
+
+    def _cursor(self, at: int | None) -> dict:
+        self._refresh()
+        status = _read_json(self.run / "status.json").get("status")
+        if status is None:
+            status = "legacy" if (self.run / "metrics.json").is_file() else "waiting"
+        count = len(self.entries)
+        position = at if at is not None else (count or None)
+        if position is not None and not 1 <= position <= count:
+            raise IndexError(f"Frame position {position} outside 1..{count}")
+        return {"status": status, "count": count, "position": position}
 
     def snapshot(self, at: int | None = None) -> dict:
         """Return a single frame, or the most recent complete frame when at is omitted."""
         with self.lock:
-            self._refresh()
-            status = _read_json(self.run / "status.json").get("status")
-            if status is None:
-                status = "legacy" if (self.run / "metrics.json").is_file() else "waiting"
-            count = len(self.entries)
-            result = {"status": status, "count": count, "position": None, "event": None}
-            if not count and at is None:
+            result = {**self._cursor(at), "event": None}
+            position = result["position"]
+            if position is None:
                 return result
-            position = at if at is not None else count
-            if not 1 <= position <= count:
-                raise IndexError(f"Frame position {position} outside 1..{count}")
             entry = self.entries[position - 1]
             with self.trace.open("rb") as stream:
                 stream.seek(entry.offset)
                 event = json.loads(stream.readline())
             timing = self._timing(event)
             event["timing"] = timing
-            recent = self.entries[max(0, position - WINDOW):position]
-            latencies = sorted(e.latency_ms for e in recent
-                               if e.sequence == entry.sequence and e.latency_ms is not None)
-            p95 = None
-            if latencies:
-                rank = .95 * (len(latencies) - 1)
-                i = int(rank)
-                p95 = latencies[i] + (latencies[min(i + 1, len(latencies) - 1)] - latencies[i]) * (rank - i)
-            result.update(position=position, event=event, p95_latency_ms=p95,
-                          window_frames=len(latencies), detector_calls=entry.calls,
+            result.update(event=event, p95_latency_ms=entry.p95_latency_ms,
+                          window_frames=entry.window_frames, detector_calls=entry.calls,
                           call_fraction=entry.calls / position if entry.calls is not None else None)
             return result
+
+    def telemetry(self, at: int | None = None) -> dict:
+        """Return sequence-local rolling measurements ending at a journal position."""
+        with self.lock:
+            cursor = self._cursor(at)
+            position = cursor["position"]
+            points = []
+            sequence = None
+            if position is not None:
+                sequence = self.entries[position - 1].sequence
+                for index in range(position - 1, max(-1, position - HISTORY - 1), -1):
+                    entry = self.entries[index]
+                    if entry.sequence != sequence:
+                        break
+                    points.append({"position": index + 1, "frame_index": entry.frame_index,
+                                   "action": entry.action, "latency_ms": entry.latency_ms,
+                                   "p95_latency_ms": entry.p95_latency_ms,
+                                   "call_fraction": entry.call_fraction, "power_w": entry.power_w})
+                points.reverse()
+            return {**cursor, "sequence": sequence, "window": WINDOW, "points": points}
 
     def image(self, at: int) -> tuple[str, bytes]:
         event = self.snapshot(at)["event"]
@@ -142,10 +192,13 @@ def _handler(log: FrameLog):
             try:
                 query = parse_qs(url.query)
                 at = int(query["at"][0]) if "at" in query else None
-                if url.path == "/":
-                    mime, body = "text/html; charset=utf-8", files("blink").joinpath("watch.html").read_bytes()
+                if url.path in ("/", "/telemetry"):
+                    page = "watch.html" if url.path == "/" else "telemetry.html"
+                    mime, body = "text/html; charset=utf-8", files("blink").joinpath(page).read_bytes()
                 elif url.path == "/state":
                     mime, body = "application/json", json.dumps(log.snapshot(at), allow_nan=False).encode()
+                elif url.path == "/telemetry.json":
+                    mime, body = "application/json", json.dumps(log.telemetry(at), allow_nan=False).encode()
                 elif url.path == "/image" and at is not None:
                     mime, body = log.image(at)
                 else:
@@ -179,12 +232,16 @@ def add_watch_parser(subparsers):
     parser.add_argument("run", type=Path, help="A single run's output directory")
     parser.add_argument("--data", type=Path, help="Replacement data root when replaying on another machine")
     parser.add_argument("--port", type=int, default=8765, help="Local viewer port (default 8765)")
+    parser.add_argument("--wait", action="store_true",
+                        help="Serve the viewer immediately and follow this exact directory when it appears")
     parser.add_argument("--once", action="store_true", help="Print a single JSON snapshot and exit")
     parser.add_argument("--at", type=int, help="1-based trace position for --once (default latest)")
 
 
 def run_watch(args):
-    log = FrameLog(args.run, args.data)
+    if args.wait and args.once:
+        raise ValueError("--wait serves a live monitor and cannot be combined with --once")
+    log = FrameLog(args.run, args.data, wait=args.wait)
     if args.once:
         try:
             return log.snapshot(args.at)
@@ -201,6 +258,7 @@ def run_watch(args):
     with server:
         port = server.server_port
         print(f"Blink viewer: http://127.0.0.1:{port}/\n"
+              f"Telemetry monitor: http://127.0.0.1:{port}/telemetry\n"
               f"For a remote host: ssh -L {port}:127.0.0.1:{port} USER@HOST\n"
               "Press Ctrl+C to close the viewer.", file=sys.stderr, flush=True)
         try:

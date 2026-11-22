@@ -39,7 +39,7 @@ Use the qualification directory printed on your machine. Qualification executes 
 .venv/bin/blink rescore RUN_DIRECTORY --data data/visdrone/val
 ```
 
-The live viewer displays the video frame, fresh and propagated boxes, decision reason, latency, detector-call rate, and available power. Forward port 8765 over SSH to view a remote run. Rendering is separate from inference. The same trace supports replay after completion.
+Open the annotated video at `http://127.0.0.1:8765/`. Select **Open telemetry monitor** for a second window showing detector-call rate, p95 latency, and available GPU power as the run progresses. Both views follow the same recorded decisions. Pause on a frame and open the other view to inspect that moment. On GCP, forward port 8765 over SSH for both windows. Either view also works on completed runs.
 
 See the [reproduction guide](docs/reproduction.md) for the exact commands and the [experiment configuration](configs/reference.yaml) for the named windows and policy settings.
 

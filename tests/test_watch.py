@@ -80,6 +80,28 @@ def test_image_relocation_and_api(tmp_path):
     assert b"404 " in request(FrameLog(run), "/image?at=1")
 
 
+def test_prearm_monitors_before_runner_reserves_output(tmp_path):
+    from blink.artifacts import reserve_directory
+    from blink.cli import make_parser
+    from blink.watch import run_watch
+
+    run = tmp_path / "upcoming"
+    with pytest.raises(FileNotFoundError):
+        FrameLog(run)
+    log = FrameLog(run, wait=True)
+    assert log.snapshot()["status"] == log.telemetry()["status"] == "waiting"
+    assert not run.exists()
+    assert reserve_directory(run) == run.resolve()
+    (run / "status.json").write_text('{"status": "running"}')
+    first = write_event(101, 8, 1)
+    (run / "frames.jsonl").write_text(json.dumps(first) + "\n")
+    assert log.snapshot()["event"] == first
+    assert log.telemetry()["points"][0]["frame_index"] == 101
+    args = make_parser().parse_args(["watch", str(run), "--wait", "--once"])
+    with pytest.raises(ValueError):
+        run_watch(args)
+
+
 def test_source_path_is_confined_to_data_root(tmp_path):
     run = tmp_path / "bundle"
     data = tmp_path / "data"

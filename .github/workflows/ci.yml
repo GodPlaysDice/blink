@@ -29,6 +29,21 @@ jobs:
           .venv/bin/blink validate "$bundle"
           .venv/bin/blink rescore "$bundle"
           .venv/bin/blink watch "$bundle" --once --at 7
+      - name: Verify both monitors ship in the wheel
+        run: |
+          .venv/bin/python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$RUNNER_TEMP/blink-wheel" .
+          .venv/bin/python - <<'PY'
+          import os
+          import sys
+          from importlib.resources import files
+          from pathlib import Path
+          wheel, = (Path(os.environ['RUNNER_TEMP']) / 'blink-wheel').glob('*.whl')
+          sys.path.insert(0, str(wheel))
+          import blink
+          assert str(wheel) in blink.__file__
+          for name in ('watch.html', 'telemetry.html'):
+              assert files('blink').joinpath(name).read_text(encoding='utf-8').startswith('<!doctype html>')
+          PY
       - name: Preview the GCP comparison
         run: |
           .venv/bin/blink compare --config configs/reference.yaml --dry-run > runs/plan.json

@@ -20,7 +20,7 @@ blink = "blink.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-blink = ["watch.html"]
+blink = ["watch.html", "telemetry.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

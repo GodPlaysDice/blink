@@ -29,7 +29,7 @@ from .types import Detection, Frame
 def _source_identity() -> dict:
     module_root = Path(__file__).resolve().parent
     digest = hashlib.sha256()
-    for path in sorted([*module_root.glob('*.py'), module_root / 'watch.html']):
+    for path in sorted([*module_root.glob('*.py'), *module_root.glob('*.html')]):
         if path.is_file():
             digest.update(path.name.encode('utf-8') + b'\0' + hashlib.sha256(path.read_bytes()).digest())
     info = {'source_sha256': digest.hexdigest(), 'git_commit': None, 'git_dirty': None}

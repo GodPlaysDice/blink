@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Blink · Telemetry monitor</title>
+<style>
+:root {
+  color-scheme:dark; --bg:#101518; --panel:#192125; --line:#344347; --muted:#adc0c3;
+  --text:#f0f4f4; --mint:#72e8b3; --amber:#ffbd69; --blue:#83c7ff;
+  font:16px/1.45 Inter,system-ui,sans-serif; background:var(--bg); color:var(--text);
+}
+* {box-sizing:border-box}
+body {margin:0}
+main {max-width:1340px; margin:auto; padding:clamp(16px,3vw,42px)}
+header,.headline,nav,.readout,.controls,.range-label,.source {display:flex; align-items:center}
+header,.source,.range-label {justify-content:space-between}
+header {gap:16px; flex-wrap:wrap; margin-bottom:clamp(16px,3vh,30px)}
+h1,h2,p {margin:0}
+h1 {font-size:clamp(24px,3vw,38px); letter-spacing:-.035em; font-weight:620; line-height:1.15}
+nav,.headline {gap:12px}
+nav {flex-wrap:wrap}
+nav a,button {background:var(--panel); border:1px solid #526468; border-radius:4px; color:var(--text);
+  font:inherit; text-decoration:none; padding:6px 12px; cursor:pointer}
+nav a:hover,button:hover {border-color:var(--muted)}
+:focus-visible {outline:2px solid var(--mint); outline-offset:3px}
+button[aria-pressed="true"] {background:#1b3a30; border-color:var(--mint); color:#baf5db}
+#status {display:inline-flex; align-items:center; gap:7px; font-size:14px; color:var(--muted)}
+#status::before {content:""; width:8px; height:8px; border-radius:50%; background:var(--muted)}
+#status[data-state="running"]::before {background:var(--mint)}
+#status[data-state="failed"]::before,#status[data-state="disconnected"]::before {background:var(--amber)}
+.source {gap:12px; border-top:1px solid var(--line); padding:12px 0; color:var(--muted); flex-wrap:wrap}
+#sequence {color:var(--text); overflow-wrap:anywhere}
+#sequence,#frame,.measure,.axis,.frame-ticks,#position {font-family:"IBM Plex Mono",ui-monospace,monospace; font-variant-numeric:tabular-nums}
+.stack {display:grid; gap:10px}
+.metric {--ink:var(--mint); display:grid; grid-template-columns:minmax(170px,24%) minmax(0,1fr); gap:clamp(18px,3vw,46px);
+  background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:clamp(14px,2vw,25px)}
+.metric.latency {--ink:var(--amber)}
+.metric.power {--ink:var(--blue)}
+.summary {align-self:center}
+h2 {font-size:clamp(15px,1.4vw,20px); font-weight:550}
+.measure {font-size:clamp(19px,3.4vw,44px); font-weight:560; line-height:1.25; letter-spacing:-.045em; color:var(--ink); margin:5px 0}
+.measure.missing {font-size:clamp(18px,2.2vw,28px); color:var(--muted)}
+.detail,.frame-ticks,.axis,.range-label {font-size:12px; color:var(--muted)}
+.graph {min-width:0}
+.plot {height:clamp(70px,11vh,130px); display:grid; grid-template-columns:54px 1fr; gap:9px}
+.axis {display:flex; flex-direction:column; justify-content:space-between; align-items:end; line-height:1}
+.plot-area {position:relative; background:#11191d; border-radius:2px; overflow:hidden}
+canvas {display:block; width:100%; height:100%}
+.empty {position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); font-size:13px}
+[hidden] {display:none !important}
+.frame-ticks {display:flex; justify-content:space-between; margin:5px 0 0 63px; line-height:1.3}
+.controls {gap:20px; margin-top:18px; flex-wrap:wrap}
+.seek {flex:1; min-width:160px}
+input {width:100%; accent-color:var(--mint); cursor:pointer; margin:4px 0}
+#notice {color:var(--amber); margin-bottom:10px}
+@media (max-width:650px) {
+  .metric {grid-template-columns:1fr; gap:8px; padding:12px}
+  .summary {display:grid; grid-template-columns:1fr auto; align-items:center; column-gap:12px}
+  .measure {grid-column:2; grid-row:1 / span 2; margin:0}
+  .plot {height:72px}
+  .controls {gap:10px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="headline"><h1>Run telemetry</h1></div>
+  <nav aria-label="Experiment monitors"><span id="status" role="status">Connecting…</span><a id="video-link" href="/">Annotated video ↗</a></nav>
+</header>
+<p id="notice" role="status" hidden></p>
+<div class="source"><strong id="sequence">Waiting for a sequence</strong><span id="frame">No recorded frames</span></div>
+<div class="stack">
+  <section class="metric" aria-labelledby="calls-title">
+    <div class="summary"><h2 id="calls-title">Detector call rate</h2><p class="measure" id="calls">—</p><p class="detail rolling">Rolling 30 frames</p></div>
+    <div class="graph">
+      <div class="plot"><div class="axis"><span id="calls-axis-max">100%</span><span>0%</span></div>
+        <div class="plot-area"><canvas id="calls-chart" role="img" aria-label="Detector call rate by source frame"></canvas><span id="calls-empty" class="empty">No detector decisions</span></div>
+      </div>
+      <div class="frame-ticks"><span></span><span></span></div>
+    </div>
+  </section>
+  <section class="metric latency" aria-labelledby="latency-title">
+    <div class="summary"><h2 id="latency-title">P95 frame latency</h2><p class="measure" id="latency">—</p><p class="detail rolling">Rolling 30 frames</p></div>
+    <div class="graph">
+      <div class="plot"><div class="axis"><span id="latency-axis-max"></span><span>0 ms</span></div>
+        <div class="plot-area"><canvas id="latency-chart" role="img" aria-label="Rolling p95 latency by source frame"></canvas><span id="latency-empty" class="empty">No latency readings</span></div>
+      </div>
+      <div class="frame-ticks"><span></span><span></span></div>
+    </div>
+  </section>
+  <section class="metric power" aria-labelledby="power-title">
+    <div class="summary"><h2 id="power-title">GPU board power</h2><p class="measure" id="power">—</p><p class="detail">Last reading at each frame</p></div>
+    <div class="graph">
+      <div class="plot"><div class="axis"><span id="power-axis-max"></span><span>0 W</span></div>
+        <div class="plot-area"><canvas id="power-chart" role="img" aria-label="GPU board power by source frame"></canvas><span id="power-empty" class="empty">No power readings</span></div>
+      </div>
+      <div class="frame-ticks"><span></span><span></span></div>
+    </div>
+  </section>
+</div>
+<div class="controls">
+  <button type="button" id="live" aria-pressed="true">Follow live</button>
+  <div class="seek"><div class="range-label"><label for="frame-range">Recorded position</label><span id="position">0 / 0</span></div>
+    <input type="range" id="frame-range" min="1" max="1" value="1" step="1" disabled>
+  </div>
+</div>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const charts = [
+  {id:"calls", key:"call_fraction", factor:100, unit:"%", color:"#72e8b3"},
+  {id:"latency", key:"p95_latency_ms", factor:1, unit:"ms", color:"#ffbd69"},
+  {id:"power", key:"power_w", factor:1, unit:"W", color:"#83c7ff"}
+];
+function bookmark() {
+  const at = Number(new URLSearchParams(location.hash.slice(1)).get("at"));
+  return Number.isSafeInteger(at) && at > 0 ? at : null;
+}
+let selected = bookmark(), displayed = null, active = false, timer = null, revision = 0;
+function displayNumber(value, unit) {
+  if (value === null) return "Unavailable";
+  return unit === "%" ? Number(value.toFixed(1)) + "%" : value.toFixed(1) + " " + unit;
+}
+function upperBound(max) {
+  if (max <= 0) return 1;
+  const base = 10 ** Math.floor(Math.log10(max));
+  return ([1,2,5,10].find(factor => factor * base >= max) || 10) * base;
+}
+function renderChart(chart, points) {
+  const canvas = el(chart.id + "-chart"), empty = el(chart.id + "-empty");
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  const values = points.map(point => Number.isFinite(point[chart.key]) ? point[chart.key] * chart.factor : null);
+  const measured = values.filter(value => value !== null);
+  const max = chart.id === "calls" ? 100 : upperBound(Math.max(0, ...measured));
+  const value = values.length ? values[values.length - 1] : null;
+  const readout = el(chart.id);
+  readout.textContent = displayNumber(value, chart.unit);
+  readout.classList.toggle("missing", value === null);
+  el(chart.id + "-axis-max").textContent = chart.id === "calls" ? "100%" :
+    measured.length ? Number(max.toPrecision(3)) + " " + chart.unit : "";
+  empty.hidden = measured.length > 0;
+  const labels = canvas.closest(".graph").querySelector(".frame-ticks").children;
+  const first = points[0]?.frame_index, last = points[points.length - 1]?.frame_index;
+  labels[0].textContent = first === undefined ? "" : "Frame " + first;
+  labels[1].textContent = last === first ? "" : last;
+  canvas.dataset.samples = String(measured.length);
+  if (!width || !height) return;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(canvas.width / width, canvas.height / height);
+  const pad = 3, floor = height - pad;
+  ctx.strokeStyle = "#344347"; ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const y of [pad,height/2,floor]) { ctx.moveTo(0,y); ctx.lineTo(width,y); }
+  ctx.stroke();
+  ctx.strokeStyle = chart.color; ctx.fillStyle = chart.color; ctx.lineWidth = 2;
+  let previous = null, segments = 0;
+  ctx.beginPath();
+  for (let i = 0; i < points.length; i++) {
+    const frame = points[i].frame_index, sample = values[i];
+    if (sample === null) {previous = null; continue;}
+    const x = first === last ? width / 2 : pad + (frame - first) / (last - first) * (width - 2*pad);
+    const y = floor - sample / max * (height - 2*pad);
+    if (previous !== null && frame === previous + 1) ctx.lineTo(x,y);
+    else {ctx.moveTo(x,y); segments++; ctx.fillRect(x-1.5,y-1.5,3,3);}
+    previous = frame;
+  }
+  ctx.stroke();
+  canvas.dataset.segments = String(segments);
+  canvas.setAttribute("aria-label", el(chart.id+"-title").textContent +
+    (measured.length ? " from source frame " + first + " to " + last + ". Selected reading " +
+      displayNumber(value, chart.unit) + "." : ". No recorded readings."));
+}
+function render(data) {
+  displayed = data;
+  const status = el("status"), range = el("frame-range");
+  status.dataset.state = data.status;
+  status.textContent = data.status.charAt(0).toUpperCase() + data.status.slice(1);
+  el("notice").hidden = true;
+  el("sequence").textContent = data.sequence || "Waiting for a sequence";
+  const last = data.points[data.points.length - 1];
+  el("frame").textContent = last ? "Source frame " + last.frame_index : "No recorded frames";
+  el("position").textContent = (data.position || 0) + " / " + data.count;
+  range.max = Math.max(data.count, 1);
+  range.value = data.position || 1;
+  range.disabled = !data.count;
+  range.setAttribute("aria-valuetext", last ? "Position " + data.position + ", source frame " + last.frame_index : "No recorded frames");
+  document.querySelectorAll(".rolling").forEach(p => p.textContent = "Rolling " + data.window + " frames");
+  for (const chart of charts) renderChart(chart, data.points);
+}
+function reflectSelection() {
+  el("live").setAttribute("aria-pressed", String(selected === null));
+  el("video-link").href = selected === null ? "/" : "/#at=" + selected;
+}
+function select(at, updateHash) {
+  selected = at;
+  if (updateHash) history.replaceState(null, "", location.pathname + location.search + (at === null ? "" : "#at=" + at));
+  reflectSelection();
+  revision++;
+  clearTimeout(timer);
+  refresh();
+}
+async function refresh() {
+  if (active) return;
+  active = true;
+  const token = revision, at = selected;
+  let finished = false;
+  try {
+    const response = await fetch("/telemetry.json" + (at === null ? "" : "?at=" + at), {cache:"no-store"});
+    if (!response.ok) throw new Error(response.status === 404 && at !== null ?
+      "This position is outside the recorded trace. Select Follow live to return to the latest frame." :
+      "Telemetry request failed (" + response.status + "). Retrying…");
+    const data = await response.json();
+    if (revision === token) {
+      const unchanged = displayed && displayed.status === data.status && displayed.position === data.position &&
+                        displayed.count === data.count && el("notice").hidden;
+      if (!unchanged) render(data);
+      finished = ["complete","failed","legacy"].includes(data.status);
+    }
+  } catch (error) {
+    if (revision === token) {
+      el("status").textContent = "Disconnected";
+      el("status").dataset.state = "disconnected";
+      el("notice").textContent = error.message;
+      el("notice").hidden = false;
+    }
+  } finally {
+    active = false;
+    if (token !== revision) refresh();
+    else if (!finished) timer = setTimeout(refresh, 500);
+  }
+}
+el("live").addEventListener("click", () => select(null, true));
+el("frame-range").addEventListener("input", event => select(Number(event.target.value), true));
+window.addEventListener("hashchange", () => select(bookmark(), false));
+const observer = new ResizeObserver(() => {
+  if (displayed) for (const chart of charts) renderChart(chart, displayed.points);
+});
+for (const plot of document.querySelectorAll(".plot-area")) observer.observe(plot);
+reflectSelection();
+refresh();
+</script>
+</body>
+</html>
