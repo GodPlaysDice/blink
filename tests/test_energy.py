@@ -1,0 +1,156 @@
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from blink.energy import EnergyMeter, cuda_device_uuid, integrate_power, savings_percent, summarize_energy
+
+
+class Board:
+    uuid = 'GPU-11111111-2222-3333-4444-555555555555'
+
+    def __init__(self, counters=(1000, 101000), watts=None, others=()):
+        self.counters = iter(counters)
+        self.power = watts
+        self.others = list(others)
+        self.closed = False
+
+    def counter(self):
+        return next(self.counters)
+
+    def watts(self):
+        return self.power
+
+    def foreign_compute_pids(self):
+        return self.others
+
+    def close(self):
+        self.closed = True
+
+
+def get_interval(board, frames=100):
+    clock = [10.0]
+    with EnergyMeter(board, clock=lambda: clock[0]) as meter:
+        meter.start()
+        clock[0] += 2.0
+        return meter.stop(sequence='a', frames=frames)
+
+
+def test_counter_covers_all_input_frames_and_preserves_raw_readings():
+    board = Board()
+    row = get_interval(board)
+    energy = summarize_energy([row])
+    assert board.closed
+    assert (row['counter_start_mj'], row['counter_end_mj']) == (1000, 101000)
+    assert (energy['joules'], energy['joules_per_frame']) == (100, 1)
+    assert energy['device_uuid'] == board.uuid
+    assert energy['scope'] == 'gpu_board'
+    assert energy['method'] == 'nvml_counter'
+    assert json.loads(json.dumps(energy))['status'] == 'measured'
+
+
+@pytest.mark.parametrize('end', [500, 1000, None])
+def test_counter_reset_no_change_or_missing_fails(end):
+    row = get_interval(Board((1000, end)))
+    assert row['status'] == 'unavailable'
+    assert row['joules'] is None
+    assert summarize_energy([row])['joules_per_frame'] is None
+
+
+def test_unavailable_cpu_or_foreign_process_disables_savings():
+    shared = get_interval(Board(others=[123]))
+    assert shared['joules'] is None
+    assert shared['other_compute_pids_end'] == [123]
+    with EnergyMeter.for_detector(SimpleNamespace(device='cpu')) as meter:
+        meter.start()
+        cpu = meter.stop(sequence='b', frames=75)
+    energy = summarize_energy([get_interval(Board()), cpu])
+    assert energy['frames'] == 175
+    assert energy['status'] == 'unavailable'
+    assert energy['joules'] is None
+    assert savings_percent(1, energy['joules_per_frame']) is None
+    assert savings_percent(1, 0.75) == pytest.approx(25)
+    assert savings_percent(1, 1.25) == pytest.approx(-25)
+    assert savings_percent(0, 1) is None
+
+
+def test_integrate_irregular_times_and_reject_invalid_samples():
+    assert integrate_power([(0, 50), (.3, 50), (2, 50)], max_gap_s=2) == pytest.approx(100)
+    assert integrate_power([(0, 40), (1, 60), (1.5, 40)], max_gap_s=1) == pytest.approx(75)
+    for samples in ([(0, 2)], [(0, 50), (.9, None)], [(0, 50), (.9, float('nan'))],
+                    [(0, 50), (2, 50)], [(1, 50), (1, 50)]):
+        assert integrate_power(samples, max_gap_s=1) is None
+
+
+def test_sampled_fallback_includes_boundaries_and_all_frames(monkeypatch):
+    monkeypatch.setattr(EnergyMeter, '_sample', lambda self: None)
+    clock = [20.0]
+    with EnergyMeter(Board((None,), watts=50), clock=lambda: clock[0]) as meter:
+        meter.start()
+        # Drive the same sampling path deterministically on a manual clock.
+        for step in range(1, 20):
+            clock[0] = 20 + step * 0.1
+            meter._samples.append(meter._read_power())
+        clock[0] = 22.0
+        row = meter.stop(sequence='a', frames=100)
+    result = summarize_energy([row])
+    assert result['method'] == 'nvml_sampled_power'
+    assert result['joules'] == pytest.approx(100)
+    assert result['joules_per_frame'] == pytest.approx(1.0)
+    assert len(row['power_samples_monotonic_s_w']) == 21
+
+
+def test_sparse_or_short_power_fallback_unavailable():
+    assert get_interval(Board((None,), watts=50))['joules'] is None
+    clock = [10.0]
+    with EnergyMeter(Board((None,), watts=50), clock=lambda: clock[0]) as meter:
+        meter.start()
+        clock[0] = 10.1
+        meter._samples.append(meter._read_power())
+        clock[0] = 10.2
+        assert meter.stop(sequence='a', frames=5)['status'] == 'unavailable'
+
+
+def test_remapped_cuda_device_is_resolved_by_uuid(monkeypatch):
+    selected = Board.uuid
+    looked_up = []
+    cuda = SimpleNamespace(current_device=lambda: 0, get_device_properties=lambda device:
+                           SimpleNamespace(uuid=selected.removeprefix('GPU-')))
+    class ApiError(Exception):
+        pass
+
+    def unsupported(handle):
+        raise ApiError()
+
+    fake = SimpleNamespace(nvmlInit=lambda: None, nvmlShutdown=lambda: None, NVMLError=ApiError,
+                           nvmlDeviceGetHandleByUUID=lambda name: looked_up.append(name) or name,
+                           nvmlDeviceGetUUID=lambda handle: handle.encode(),
+                           nvmlDeviceGetTotalEnergyConsumption=unsupported,
+                           nvmlDeviceGetPowerUsage=unsupported, nvmlDeviceGetComputeRunningProcesses=unsupported)
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '2,0')
+    monkeypatch.setitem(sys.modules, 'pynvml', fake)
+    detector = SimpleNamespace(device='cuda', torch=SimpleNamespace(cuda=cuda))
+    with EnergyMeter.for_detector(detector) as meter:
+        assert meter.board.uuid == selected
+        meter.start()
+        row = meter.stop(sequence='x', frames=2)
+        assert row['status'] == 'unavailable'
+        assert row['other_compute_pids_start'] is None
+    assert looked_up == [selected]
+
+def test_mig_identity_available_without_board_attribution(monkeypatch):
+    uid = '11111111-2222-3333-4444-555555555555'
+    cuda = SimpleNamespace(current_device=lambda: 0, get_device_properties=lambda index:
+                           SimpleNamespace(uuid=uid, name='NVIDIA A100 MIG 1g.5gb'))
+    detector = SimpleNamespace(device='cuda', torch=SimpleNamespace(cuda=cuda))
+    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+    assert cuda_device_uuid(detector) == f'MIG-{uid}'
+    class ApiError(Exception):
+        pass
+
+    monkeypatch.setitem(sys.modules, 'pynvml', SimpleNamespace(
+        nvmlInit=lambda: None, nvmlShutdown=lambda: None, NVMLError=ApiError))
+    with EnergyMeter.for_detector(detector) as meter:
+        assert meter.board is None
+        assert 'MIG' in meter.reason
