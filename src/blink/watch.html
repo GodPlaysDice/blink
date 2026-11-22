@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blink · Run viewer</title>
+<style>
+:root {color-scheme:dark; --bg:#101518; --panel:#192024; --line:#364247; --text:#f0f4f4; --muted:#b1c1c3; --green:#66e6b3; --amber:#ffbc57}
+* {box-sizing:border-box}
+body {margin:0; background:var(--bg); color:var(--text); font:15px/1.4 Inter,system-ui,sans-serif}
+main {max-width:1240px; margin:auto; padding:clamp(15px,3vw,42px)}
+header,.legend,.player,label {display:flex; align-items:center; gap:12px}
+header {justify-content:space-between; margin-bottom:12px; flex-wrap:wrap}
+h1 {font-size:clamp(21px,3vw,29px); font-weight:620; margin:0}
+#status {font:14px ui-monospace,monospace; color:var(--muted)}
+.stage {position:relative; display:grid; place-items:center; background:#080c0e; min-height:185px; border:1px solid var(--line); border-radius:5px; overflow:hidden}
+canvas {display:block; max-width:100%; max-height:60vh; object-fit:contain}
+#notice {position:absolute; text-align:center; color:var(--text); background:#101518e8; padding:6px 12px}
+.legend {justify-content:space-between; flex-wrap:wrap; margin:9px 0 18px}
+.legend span,.position {color:var(--muted)}
+.key {display:inline-flex; align-items:center; gap:7px; margin-left:12px}
+.key:before {content:""; width:12px; height:7px; border:2px solid var(--green)}
+.key.pr:before {border-color:var(--amber); border-style:dashed}
+.player {flex-wrap:wrap; gap:8px; background:var(--panel); padding:12px; border:1px solid var(--line); border-radius:5px}
+button {font:inherit; border-radius:3px; color:var(--text); background:#263136; border:1px solid #56676b; padding:5px 11px; cursor:pointer}
+button:focus-visible,input:focus-visible {outline:2px solid var(--green)}
+button[aria-pressed="true"] {background:#244537; color:#b3ffe2; border-color:var(--green)}
+input {flex:1; min-width:100px; accent-color:var(--green); cursor:pointer}
+.position {min-width:62px; text-align:right; font-variant-numeric:tabular-nums}
+dl {display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:1px; margin:18px 0; background:var(--line); border:1px solid var(--line)}
+dl div {background:var(--panel); padding:11px 14px; min-width:0}
+dt {color:var(--muted); font-size:13px}
+dd {margin:3px 0 0; font:600 clamp(14px,2vw,21px)/1.3 ui-monospace,monospace; overflow-wrap:anywhere}
+@media(max-width:650px){dl{grid-template-columns:repeat(2,1fr)} #slider{order:1; flex-basis:75%}.position{order:2}}
+</style>
+<main>
+<header><h1>Blink run viewer</h1><span id="status" role="status">Connecting…</span></header>
+<section class="stage" aria-label="Annotated source frame"><canvas id="view" width="640" height="360"></canvas><span id="notice">Waiting for a frame…</span></section>
+<div class="legend"><strong id="frame">—</strong><span><span class="key">Detector</span><span class="key pr">Propagated</span></span></div>
+<div class="player">
+<button id="live" aria-pressed="true">Follow live</button>
+<button id="prev" aria-label="Previous frame">◀</button><button id="play" title="Replay the recorded frames in order, up to 10 per second">Play</button><button id="next" aria-label="Next frame">▶</button>
+<input id="slider" type="range" min="1" max="1" value="1" aria-label="Recorded frame position">
+<span class="position" id="position">0 / 0</span>
+<button id="bookmark" title="Save the current position in the page URL">Bookmark</button>
+</div>
+<dl>
+<div><dt>Decision</dt><dd id="reason">—</dd></div>
+<div><dt>Detector calls</dt><dd id="calls">—</dd></div>
+<div><dt>Frame latency</dt><dd id="latency">—</dd></div>
+<div><dt id="p95label">Rolling p95</dt><dd id="p95">—</dd></div>
+<div><dt>GPU power</dt><dd id="power">—</dd></div>
+</dl>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const bookmark = Number(new URLSearchParams(location.hash.slice(1)).get("at"));
+let selected = Number.isInteger(bookmark) && bookmark > 0 ? bookmark : null;
+let following = selected === null, playing = false, count = 0, shown = 0;
+let imagePosition = 0, generation = 0, timer;
+const names = ["","pedestrian","people","bicycle","car","van","truck","tricycle","awning-tricycle","bus","motor"];
+function number(value, unit) {
+  return value === null || value === undefined || value === "" ? "—" : Number(value).toFixed(1) + " " + unit;
+}
+function choose(at) {
+  following = false; playing = false;
+  selected = Math.max(1, Math.min(count || 1, at));
+  requestUpdate();
+}
+function controls() {
+  el("live").setAttribute("aria-pressed", String(following));
+  el("play").textContent = playing ? "Pause" : "Play";
+}
+el("live").onclick = () => {following = true; playing = false; selected = null; requestUpdate()};
+el("slider").oninput = e => choose(Number(e.target.value));
+el("prev").onclick = () => choose((selected || shown) - 1);
+el("next").onclick = () => choose((selected || shown) + 1);
+el("play").onclick = () => {
+  if (!count) return;
+  const restart = !playing && shown === count;
+  playing = !playing; following = false; selected = restart ? 1 : (shown || 1);
+  requestUpdate();
+};
+el("bookmark").onclick = () => {
+  if (shown) {history.replaceState(null, "", "#at=" + shown); choose(shown)}
+};
+function requestUpdate() {
+  clearTimeout(timer); controls(); tick(++generation);
+}
+async function draw(state, token) {
+  const event = state.event, canvas = el("view");
+  const image = new Image();
+  image.src = "/image?at=" + state.position;
+  try {await image.decode()} catch {
+    if (token === generation) {
+      canvas.getContext("2d").clearRect(0,0,canvas.width,canvas.height);
+      el("notice").textContent = "Source image unavailable. Reopen with --data pointing to the matching dataset.";
+      el("notice").hidden = false;
+    }
+    return;
+  }
+  if (token !== generation) return;
+  canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(image,0,0);
+  const scale = Math.max(1, canvas.width / 900);
+  ctx.lineWidth = 2 * scale; ctx.font = Math.round(13 * scale) + "px system-ui";
+  for (const obj of event.objects) {
+    const [x,y,r,b] = obj.box, fresh = obj.source === "detector";
+    const color = fresh ? "#66e6b3" : "#ffbc57";
+    ctx.strokeStyle = color; ctx.setLineDash(fresh ? [] : [6*scale,3*scale]);
+    ctx.strokeRect(x,y,r-x,b-y);
+    const label = (names[obj.label] || obj.label) + (obj.track_id >= 0 ? " #" + obj.track_id : "");
+    const height = 16*scale, top = Math.max(0, y-height);
+    ctx.fillStyle = "#101518dd"; ctx.fillRect(x,top,ctx.measureText(label).width+5*scale,height);
+    ctx.fillStyle = color; ctx.fillText(label,x+2*scale,top+height-3*scale);
+  }
+  canvas.setAttribute("aria-label", event.sequence + " source frame " + event.frame_index
+                      + ", " + event.objects.length + " recorded boxes");
+  el("notice").hidden = true;
+  imagePosition = state.position;
+}
+async function tick(token) {
+  let delay = 250;
+  try {
+    const target = following ? "" : "?at=" + selected;
+    const response = await fetch("/state" + target);
+    if (!response.ok) throw new Error("Requested frame unavailable (" + response.status + ")");
+    const s = await response.json();
+    if (token !== generation) return;
+    count = s.count;
+    el("status").textContent = s.status + " · " + count + " recorded";
+    if (s.event) {
+      shown = s.position;
+      const event = s.event, t = event.timing;
+      el("frame").textContent = event.sequence + " · source frame " + event.frame_index;
+      el("slider").max = count; el("slider").value = shown;
+      el("position").textContent = shown + " / " + count;
+      const decision = t.action === null || t.action === undefined ? "" : Number(t.action) ? "Detect" : "Propagate";
+      el("reason").textContent = [decision, t.reason].filter(Boolean).join(" · ") || "—";
+      el("calls").textContent = s.call_fraction === null ? "—" : s.detector_calls + " / " + shown + " (" + (s.call_fraction*100).toFixed(0) + "%)";
+      el("latency").textContent = number(t.latency_ms,"ms");
+      el("p95").textContent = number(s.p95_latency_ms,"ms");
+      el("p95label").textContent = "P95 · last " + s.window_frames + " frames";
+      el("power").textContent = t.power_w == null ? "Unavailable" : number(t.power_w,"W");
+      if (shown !== imagePosition) await draw(s, token);
+      if (token !== generation) return;
+      if (playing && shown < count) {selected = shown + 1; delay = 100}
+      else if (playing) {playing = false; controls()}
+    }
+  } catch (error) {
+    if (token === generation) el("status").textContent = error.message;
+  }
+  if (token === generation) timer = setTimeout(() => tick(token), delay);
+}
+requestUpdate();
+</script>
+</html>
