@@ -5,23 +5,36 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12']
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: |
             pyproject.toml
             requirements/*.txt
       - name: Install the pinned CPU build and run regression tests
         env:
+          PYTHON: python
           BLINK_TEST_BROWSER: /usr/bin/google-chrome
         run: bash scripts/setup.sh cpu
+      - name: Static checks
+        run: |
+          python -m pip install 'ruff==0.14.14'
+          ruff check .
+          for script in scripts/*.sh; do bash -n "$script"; done
       - name: Verify and replay the complete release fixture
         run: |
           make verify
@@ -44,6 +57,15 @@ jobs:
           for name in ('watch.html', 'telemetry.html'):
               assert files('blink').joinpath(name).read_text(encoding='utf-8').startswith('<!doctype html>')
           PY
+      - name: Install and run the wheel outside the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-env"
+          "$RUNNER_TEMP/wheel-env/bin/pip" install -r requirements/cpu.txt
+          "$RUNNER_TEMP/wheel-env/bin/pip" install --no-deps "$RUNNER_TEMP"/blink-wheel/*.whl
+          cd "$RUNNER_TEMP"
+          wheel-env/bin/pip check
+          wheel-env/bin/blink compare --dry-run > wheel-plan.json
+          wheel-env/bin/python -c 'import json; assert json.load(open("wheel-plan.json"))["runs"] == 9'
       - name: Preview the GCP comparison
         run: |
           .venv/bin/blink compare --config configs/reference.yaml --dry-run > runs/plan.json
@@ -58,17 +80,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       - name: Resolve the target CUDA wheels on Linux
         run: |
           python -m pip install 'pip==25.2'
           python -m pip install --dry-run --ignore-installed --only-binary=:all: --report /tmp/blink-gpu-lock.json -r requirements/gpu.txt
-          python - <<'PY'
-          import json
-          plan = {p['metadata']['name'].lower(): p['metadata']['version']
-                  for p in json.load(open('/tmp/blink-gpu-lock.json'))['install']}
-          assert plan['torch'] == '2.8.0+cu128' and plan['torchvision'] == '0.23.0+cu128'
-          PY
+          python scripts/check_lock.py requirements/gpu.txt --report /tmp/blink-gpu-lock.json
+
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check locked public versions against the PyPI advisory database
+        run: python3 scripts/check_lock.py requirements/gpu.txt
