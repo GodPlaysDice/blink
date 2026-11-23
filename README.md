@@ -81,6 +81,6 @@ runs/                    # Experiment results (not committed)
 
 Each run writes `metrics.json`, `timings.csv`, `frames.jsonl`, `manifest.json` and VisDrone-format prediction text files. Videos appear if requested. The standard scoring toolkit is still required before making **official** benchmark claims.
 
-## Experiment ownership
+## On Experiments
 
-Bo owns the benchmark, cloud qualification, experiments, and release decisions. Alex can reproduce selected runs on his own GCP account. The [open issues](https://github.com/GodPlaysDice/blink/issues) track outstanding real-data evidence. The [research protocol](docs/experiments.md) defines the five-class pilot, matched-compute analysis, and later profiler-guided optimization.
+The [open issues](https://github.com/GodPlaysDice/blink/issues) track outstanding real-data evidence. The [research protocol](docs/experiments.md) defines the five-class pilot, matched-compute analysis, and later profiler-guided optimization.
