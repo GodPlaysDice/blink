@@ -54,12 +54,14 @@ def test_report_reconciles_per_frame_stages_and_empty_cohorts(tmp_path, policy, 
 def test_cuda_and_nested_detector_times_remain_separate():
     totals = dict(decode_ms=2, predict_ms=0, association_ms=1, gate_ms=2,
                   detect_call_ms=19, frame_processing_ms=25, unattributed_ms=1,
-                  preprocess_ms=2, h2d_ms=3, detector_wall_ms=10, post_ms=3,
+                  preprocess_ms=2, h2d_ms=3, gpu_input_conversion_ms=2,
+                  detector_wall_ms=8, post_ms=3,
                   detector_cuda_ms=8)
     values = performance._cohort(totals, 2, has_cuda=True)
     assert sum(values['mean_stage_wall_ms'].values()) == values['mean_frame_processing_ms'] == 12.5
     assert values['mean_stage_wall_ms']['detect_call_ms'] == 9.5
     assert sum(values['mean_detector_stage_wall_ms'].values()) == 9
+    assert values['mean_detector_stage_wall_ms']['gpu_input_conversion_ms'] == 1
     assert values['mean_detector_cuda_ms'] == 4
 
 

@@ -46,6 +46,16 @@ def make_parser() -> argparse.ArgumentParser:
     toy.add_argument('--video', action='store_true')
     from .watch import add_watch_parser
     add_watch_parser(sub)
+    from .matrix import VARIANTS
+    matrix = sub.add_parser('matrix', help='Benchmark all eight detector variants across three policies')
+    matrix.add_argument('--config', type=Path, help='Experiment YAML (defaults to the reference config)')
+    matrix.add_argument('--data', type=Path, default=Path('data/visdrone/val'))
+    matrix.add_argument('--out', type=Path, default=Path('runs/matrix'))
+    matrix.add_argument('--group', choices=['development', 'heldout'], default='development')
+    matrix.add_argument('--policy', action='append', help='Select a configured policy (repeatable)')
+    matrix.add_argument('--run', action='append', choices=VARIANTS, help='Select a variant (repeatable)')
+    matrix.add_argument('--repeats', type=int, default=1, help='Repetitions per combination')
+    matrix.add_argument('--dry-run', action='store_true', help='Print the plan without running the GPU')
     for name, help_text in (
             ('qualify', 'Qualify the current GPU on the 30-frame VisDrone pilot'),
             ('compare', 'Run or preview the frozen, repeated comparison')):
@@ -341,6 +351,13 @@ def main(argv: list[str] | None = None) -> None:
         elif args.command == 'verify':
             from .campaign import verify
             result = verify(args.out)
+        elif args.command == 'matrix':
+            from .config import load_config
+            from .matrix import benchmark_matrix
+            config = load_config(args.config or _reference_config())
+            result = benchmark_matrix(config, args.data, args.out, group=args.group,
+                                      policies=args.policy, variants=args.run,
+                                      repeats=args.repeats, dry_run=args.dry_run)
         elif args.command in ('compare', 'qualify'):
             from .campaign import compare, qualify
             from .config import load_config

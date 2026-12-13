@@ -44,7 +44,23 @@ def test_custom_checkpoint_identity_and_native_score_cutoff(monkeypatch, tmp_pat
     if score_cutoff > 0.05:
         assert model.roi_heads.score_thresh == 0.05
 
-
+def test_compilation_wraps_only_backbone(monkeypatch, tmp_path):
+    checkpoint = tmp_path / 'model.pth'
+    checkpoint.write_bytes(b'checkpoint')
+    model = Mock()
+    model.roi_heads.score_thresh = 0.05
+    original_backbone = model.backbone
+    compile_backbone = Mock()
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(
+        load=Mock(return_value={}), compile=compile_backbone,
+        cuda=SimpleNamespace(is_available=lambda: True)))
+    monkeypatch.setitem(sys.modules, 'torchvision.models.detection', SimpleNamespace(
+        fasterrcnn_mobilenet_v3_large_320_fpn=Mock(return_value=model),
+        FasterRCNN_MobileNet_V3_Large_320_FPN_Weights=None))
+    detector = TorchvisionDetector(device='cuda', checkpoint=str(checkpoint), backbone_mode='compiled')
+    compile_backbone.assert_called_once_with(original_backbone)
+    assert detector.model is model and model.backbone is compile_backbone.return_value
+    
 def test_pinned_checkpoint_mismatch_stops_before_loading_or_allocating(monkeypatch, tmp_path):
     checkpoint = tmp_path / 'model.pth'
     checkpoint.write_bytes(b'new checkpoint')

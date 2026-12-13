@@ -13,7 +13,7 @@ from .artifacts import read_bundle, require_unprofiled
 # Host clock spans at the same level in the frame loop. The detector's
 # internal stages below belong inside detect_call_ms.
 _FRAME_STAGES = ('decode_ms', 'predict_ms', 'gate_ms', 'association_ms', 'detect_call_ms')
-_DETECTOR_STAGES = ('preprocess_ms', 'h2d_ms', 'detector_wall_ms', 'post_ms')
+_DETECTOR_STAGES = ('preprocess_ms', 'h2d_ms', 'gpu_input_conversion_ms', 'detector_wall_ms', 'post_ms')
 _TIMINGS = (*_FRAME_STAGES, *_DETECTOR_STAGES, 'detector_cuda_ms', 'frame_processing_ms')
 
 
@@ -48,7 +48,8 @@ def performance_report(directory: str | Path) -> dict:
         rows = csv.DictReader(stream)
         for row in rows:
             try:
-                values = {key: float(row[key]) for key in _TIMINGS}
+                values = {key: float(row[key]) for key in _TIMINGS if key != 'gpu_input_conversion_ms'}
+                values['gpu_input_conversion_ms'] = float(row.get('gpu_input_conversion_ms', 0))
                 if not all(math.isfinite(v) and v >= 0 for v in values.values()):
                     raise ValueError('invalid duration')
             except (KeyError, TypeError, ValueError) as exc:

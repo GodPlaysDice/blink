@@ -68,11 +68,19 @@ def validate_config(cfg: dict, path: str | Path) -> dict:
         raise ValueError('experiment must be a nonempty name')
 
     m = _mapping(cfg['model'], ('backend', 'architecture', 'weights', 'device', 'precision',
-                                 'score_threshold', 'evaluated_visdrone_ids'), ('checkpoint', 'sha256'))
+                                 'score_threshold', 'evaluated_visdrone_ids'),
+                 ('checkpoint', 'sha256', 'upload_dtype', 'backbone_mode'))
     if m['backend'] not in ('torchvision', 'toy') or m['device'] not in ('cpu', 'cuda', 'auto'):
         raise ValueError('Unknown model backend or device')
     if m['precision'] not in ('fp32', 'amp') or (m['precision'] == 'amp' and m['device'] != 'cuda'):
         raise ValueError('AMP requires an explicit CUDA device')
+    upload = m.get('upload_dtype', 'fp32')
+    backbone = m.get('backbone_mode', 'eager')
+    if upload not in ('fp32', 'uint8') or backbone not in ('eager', 'compiled'):
+        raise ValueError('Expected fp32/uint8 upload and eager/compiled backbone')
+    if (upload == 'uint8' or backbone == 'compiled') and (
+            m['backend'] != 'torchvision' or m['device'] != 'cuda'):
+        raise ValueError('uint8 upload and backbone compilation require TorchVision with CUDA')
     _number(m['score_threshold'], 'score_threshold', maximum=1)
     if m['backend'] == 'toy':
         if (m['weights'] != 'toy' or m['device'] != 'cpu' or m['precision'] != 'fp32'

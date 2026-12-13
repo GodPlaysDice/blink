@@ -21,6 +21,9 @@ class DetectorTiming:
     detector_wall_ms: float = 0.0
     post_ms: float = 0.0
     detect_call_ms: float = 0.0
+    gpu_input_conversion_ms: float = 0.0
+    upload_bytes: int = 0
+ 
 
 
 class ToyDetector:
@@ -77,7 +80,8 @@ class TorchvisionDetector:
     """
     def __init__(self, device: str = 'auto', architecture: str = 'mobile320',
                  checkpoint: str | None = None, score_threshold: float = 0.40,
-                 precision: str = 'fp32', *, checkpoint_sha256: str | None = None):
+                 precision: str = 'fp32', *, checkpoint_sha256: str | None = None,
+                 upload_dtype: str = 'fp32', backbone_mode: str = 'eager'):
         import torch
         self.torch = torch
         self.device = ('cuda' if torch.cuda.is_available() else 'cpu') if device == 'auto' else device
@@ -88,7 +92,13 @@ class TorchvisionDetector:
             raise ValueError('precision must be fp32 or amp')
         if precision == 'amp' and self.device != 'cuda':
             raise ValueError('AMP mode requires CUDA in this controlled experiment')
+        if upload_dtype not in ('fp32', 'uint8') or backbone_mode not in ('eager', 'compiled'):
+            raise ValueError('Expected fp32/uint8 upload and eager/compiled backbone')
+        if self.device != 'cuda' and (upload_dtype == 'uint8' or backbone_mode == 'compiled'):
+            raise ValueError('uint8 upload and backbone compilation require CUDA in this experiment')
         self.precision = precision
+        self.upload_dtype = upload_dtype
+        self.backbone_mode = backbone_mode
         self.architecture = architecture
         if not 0 <= score_threshold <= 1:
             raise ValueError('score_threshold must be between zero and one')
@@ -141,6 +151,8 @@ class TorchvisionDetector:
             dtype = np.float16 if self.precision == 'amp' else np.float32
             self.model.roi_heads.score_thresh = float(np.nextafter(dtype(self.threshold), dtype(-np.inf)))
         self.model.to(self.device).eval()
+        if backbone_mode == 'compiled':
+            self.model.backbone = torch.compile(self.model.backbone)
         self.peak_memory_bytes = 0
 
     def warmup(self, frame: np.ndarray, repetitions: int = 2) -> None:
@@ -153,7 +165,9 @@ class TorchvisionDetector:
             self.torch.cuda.reset_peak_memory_stats()
 
     def detect(self, frame: np.ndarray) -> tuple[list[Detection], DetectorTiming]:
-        return self._detect(frame, self._preprocess, self._to_device, self._forward, self._postprocess)
+        convert = self._convert_input if self.upload_dtype == 'uint8' else None
+        return self._detect(frame, self._preprocess, self._to_device, self._forward, self._postprocess,
+                            convert=convert)
 
     def profiled_detect(self, profiler):
         """Bind diagnostic ranges once for the sequence being traced."""
@@ -162,21 +176,31 @@ class TorchvisionDetector:
         transfer = self._to_device
         if self.device == 'cuda':
             transfer = bind_stage(profiler, 'blink.detector.h2d', transfer)
+        convert = None
+        if self.upload_dtype == 'uint8':
+            convert = bind_stage(profiler, 'blink.detector.input_conversion', self._convert_input)
         return partial(self._detect,
                        preprocess=bind_stage(profiler, 'blink.detector.preprocess', self._preprocess),
                        transfer=transfer,
                        forward=bind_stage(profiler, 'blink.detector.forward', self._forward),
-                       postprocess=bind_stage(profiler, 'blink.detector.post', self._postprocess))
+                       postprocess=bind_stage(profiler, 'blink.detector.post', self._postprocess),
+                       convert=convert)
 
     def _preprocess(self, frame):
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        return self.torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
+        tensor = self.torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1)
+        return tensor if self.upload_dtype == 'uint8' else tensor.float() / 255.0
 
     def _to_device(self, tensor):
         tensor = tensor.to(self.device, non_blocking=False)
         if self.device == 'cuda':
             self.torch.cuda.synchronize()  # complete H2D before timing inference
         return tensor
+    
+    def _convert_input(self, tensor):
+        converted = tensor.float() / 255.0
+        self.torch.cuda.synchronize()
+        return converted
 
     def _forward(self, tensor):
         torch = self.torch
@@ -211,12 +235,16 @@ class TorchvisionDetector:
                 detections.append(Detection(b, c, float(score)))
         return detections
 
-    def _detect(self, frame, preprocess, transfer, forward, postprocess):
+    def _detect(self, frame, preprocess, transfer, forward, postprocess, *, convert=None):
         started = perf_counter()
         tensor = preprocess(frame)
+        upload_bytes = tensor.numel() * tensor.element_size() if self.device == 'cuda' else 0
         prepared = perf_counter()
         tensor = transfer(tensor)
         transferred = perf_counter()
+        if convert is not None:
+            tensor = convert(tensor)
+        forward_start = perf_counter() if convert is not None else transferred
         output, cuda_ms = forward(tensor)
         inferred = perf_counter()
         detections = postprocess(output, frame)
@@ -227,7 +255,9 @@ class TorchvisionDetector:
         timing = DetectorTiming(preprocess_ms=(prepared - started) * 1000,
                                 h2d_ms=(transferred - prepared) * 1000,
                                 detector_cuda_ms=cuda_ms,
-                                detector_wall_ms=(inferred - transferred) * 1000,
+                                detector_wall_ms=(inferred - forward_start) * 1000,
                                 post_ms=(converted - inferred) * 1000,
-                                detect_call_ms=(perf_counter() - started) * 1000)
+                                detect_call_ms=(perf_counter() - started) * 1000,
+                                gpu_input_conversion_ms=(forward_start - transferred) * 1000,
+                                upload_bytes=upload_bytes)
         return detections, timing

@@ -24,7 +24,9 @@ def detector_from_config(config: dict):
     elif model['backend'] == 'torchvision':
         detector = TorchvisionDetector(device=model['device'], architecture=model['architecture'],
                                        precision=model['precision'], score_threshold=model['score_threshold'],
-                                       checkpoint=model.get('checkpoint'), checkpoint_sha256=model.get('sha256'))
+                                       checkpoint=model.get('checkpoint'), checkpoint_sha256=model.get('sha256'),
+                                       upload_dtype=model.get('upload_dtype', 'fp32'),
+                                       backbone_mode=model.get('backbone_mode', 'eager'))
     else:
         raise ValueError(f"Unknown detector backend: {model['backend']}")
     if sorted(detector.supported_classes) != sorted(model['evaluated_visdrone_ids']):

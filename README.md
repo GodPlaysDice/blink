@@ -33,6 +33,48 @@ make qualify
 
 Use the qualification directory printed on your machine. Qualification executes the real detector for three warm-ups and 30 scored frames. The development comparison measures full detection, fixed every fourth frame, and predictive scheduling on the same 180 frames over three repetitions. The five-class pilot uses pretrained TorchVision weights. Keep the run bundle and its commit ID with every reported result.
 
+## Benchmark detector optimizations
+
+Use the same NVIDIA environment, dataset and YAML as the policy benchmark.
+
+```bash
+.venv/bin/blink matrix --dry-run
+.venv/bin/blink matrix
+.venv/bin/blink matrix --policy full
+.venv/bin/blink matrix --policy predictive --run baseline --run ABC
+```
+
+The default runs `full`, `fixed`, and `predictive` once for each of eight detector
+variants. A enables AMP for the forward pass. B uploads `uint8` pixels and
+converts them to normalized FP32 on CUDA. C compiles only the detector backbone.
+The run labels are `baseline`, `A`, `B`, `C`, `AB`, `AC`, `BC`, and `ABC`.
+The baseline uses FP32 forward, FP32 upload, and eager execution.
+
+Use repeatable `--policy` and `--run` options to select subsets, `--repeats` for
+repeated measurements, and `--group heldout` for held-out clips. Use `--config`
+to change the clip windows, pacing, FPS, or warmup consistently across the study.
+The reference config uses unpaced replay and three warmup calls. Warmup stays
+outside the measured frame latency and energy window. A new shape in a later
+clip may trigger compilation during the run, so use a single window or
+consistent frame sizes for steady-state comparisons.
+
+Each invocation writes a fresh matrix directory (by default `runs/matrix`).
+`matrix.csv` adds one row per completed run. `matrix.json` records the plan and
+completion status, and the per-run bundles contain timings, predictions, and
+energy details. The CSV uses these definitions:
+
+| Column | Meaning |
+| --- | --- |
+| overall latency, p95 latency | Mean and 95th percentile input-frame latency in milliseconds |
+| boxes | Total output boxes across scored frames, including propagated boxes |
+| detector calls | Calls on scored frames, excluding warmup |
+| GPU power usage | Average GPU board watts over the scored intervals, calculated as measured joules divided by their total duration. Empty when energy telemetry is unavailable. |
+| accuracy | Pilot detection F1 on the configured classes and IoU threshold, on a 0–1 scale |
+
+For individual runs or a pipeline profile, `model.precision` accepts `fp32` or
+`amp`, `model.upload_dtype` accepts `fp32` or `uint8`, and
+`model.backbone_mode` accepts `eager` or `compiled`.
+
 ## Watch, replay, and rescore
 
 ```bash
