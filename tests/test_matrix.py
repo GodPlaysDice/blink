@@ -18,15 +18,10 @@ def test_matrix_cli_plan_and_filters(tmp_path, capsys):
     main(['matrix', '--dry-run', '--out', str(out)])
     plan = json.loads(capsys.readouterr().out)
     assert not out.exists()
-    assert plan['runs'] == 72 and plan['repeats'] == 3
-    variants = list(matrix.VARIANTS)
-    for i, expected in enumerate([['full', 'fixed', 'predictive'],
-                                  ['fixed', 'predictive', 'full'],
-                                  ['predictive', 'full', 'fixed']]):
-        jobs = [j for j in plan['jobs'] if j['repeat'] == i + 1]
-        order = variants[::-1] if i == 1 else variants
-        assert [(j['variant'], j['policy']) for j in jobs] == [
-            (v, policy) for v in order for policy in expected]
+    assert plan['runs'] == 24 and plan['repeats'] == 1
+    assert [(j['variant'], j['policy']) for j in plan['jobs']] == list(
+        product(matrix.VARIANTS, ('full', 'fixed', 'predictive')))
+    assert all(j['repeat'] == 1 and j['run'] == j['variant'] for j in plan['jobs'])
     axes = set(product(('fp32', 'amp'), ('fp32', 'uint8'), ('eager', 'compiled')))
     for policy in ('full', 'fixed', 'predictive'):
         models = [job['model'] for job in plan['jobs'] if job['policy'] == policy]
@@ -36,6 +31,19 @@ def test_matrix_cli_plan_and_filters(tmp_path, capsys):
     selected = json.loads(capsys.readouterr().out)
     assert [(j['policy'], j['run']) for j in selected['jobs']] == [
         ('fixed', 'ABC-01'), ('fixed', 'ABC-02')]
+
+
+def test_custom_matrix_repeats_rotate_policies_and_reverse_variants(capsys):
+    main(['matrix', '--dry-run', '--repeats', '3'])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan['runs'] == 72 and plan['repeats'] == 3
+    variants = list(matrix.VARIANTS)
+    orders = [('full', 'fixed', 'predictive'), ('fixed', 'predictive', 'full'),
+              ('predictive', 'full', 'fixed')]
+    for i, policies in enumerate(orders, 1):
+        jobs = [j for j in plan['jobs'] if j['repeat'] == i]
+        order = variants if i % 2 else variants[::-1]
+        assert [(j['variant'], j['policy']) for j in jobs] == list(product(order, policies))
 
 
 @pytest.fixture
@@ -68,7 +76,7 @@ def test_matrix_writes_24_rows_using_the_existing_runner(toy_matrix, monkeypatch
         return {'run_dir': str(path)}
 
     monkeypatch.setattr(matrix, 'qualify', qualify)
-    result = matrix.benchmark_matrix(*toy_matrix, repeats=1)
+    result = matrix.benchmark_matrix(*toy_matrix)
     assert calls == [toy_matrix[2] / 'qualification']
     with Path(result['csv']).open(newline='') as handle:
         rows = list(csv.DictReader(handle))

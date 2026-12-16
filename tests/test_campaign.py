@@ -28,8 +28,16 @@ def test_dry_plan_resolves_reference_without_creating_files(tmp_path):
     config = load_config(Path(__file__).resolve().parents[1] / 'configs/reference.yaml')
     plan = compare(config, tmp_path / 'missing-data', tmp_path / 'result', dry_run=True)
     assert not (tmp_path / 'result').exists()
-    assert plan['runs'] == 9 and plan['frames_per_run'] == 180
+    assert plan['runs'] == 3 and plan['frames_per_run'] == 180
     assert plan['policies'][0]['compensate_camera'] is False
+    assert plan['schedule'] == [{'repeat': 1, 'order': ['full', 'fixed', 'predictive']}]
+
+
+def test_custom_comparison_repeats_rotate_policies(tmp_path):
+    config = load_config(Path(__file__).resolve().parents[1] / 'configs/reference.yaml')
+    config['comparison']['repeats'] = 3
+    plan = compare(config, tmp_path / 'missing-data', tmp_path / 'result', dry_run=True)
+    assert plan['runs'] == 9 and len(plan['schedule']) == 3
     for pos in range(3):
         assert {r['order'][pos] for r in plan['schedule']} == {'full', 'fixed', 'predictive'}
 

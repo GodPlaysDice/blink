@@ -27,3 +27,4 @@ dist/
 *.avi
 *.prof
 *.trace.json
+/wandb/

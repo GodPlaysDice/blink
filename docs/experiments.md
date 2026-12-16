@@ -9,7 +9,7 @@
 
 ## Frozen first comparison
 
-The release config names a 180-frame development window and a sequence-disjoint held-out window. Qualification uses the first 30 development frames and three warm-ups. The first campaign compares full, fixed K=4 and predictive, rotating their order over three paired repetitions on the same device. Report board J/input frame, measured GPU ms/input frame, latency, class-restricted pilot scores, and detector-confirmed discovery of post-start entrants. Each repeat is paired with its own full baseline. One development clip establishes behavior on that clip. Broader research conclusions require additional frozen sequences and hardware measurements.
+The release config names a 180-frame development window and a sequence-disjoint held-out window. Qualification uses the first 30 development frames and three warm-ups. Each operator runs Full, Fixed K=4 and Predictive once each on one qualified device. The [Team 43 single-pass study](one_pass.md) describes the complete schedule. Report board J/input frame, measured GPU ms/input frame, latency, class-restricted pilot scores, and detector-confirmed discovery of post-start entrants. Pair each policy with its own session’s Full baseline. Keep the two operators’ measurements separate. A single pass cannot estimate run-to-run variation. One development clip establishes behavior on that clip. Broader research conclusions require additional frozen sequences and hardware measurements.
 
 ## Required methods
 
@@ -20,7 +20,7 @@ The release config names a 180-frame development window and a sequence-disjoint 
 1. Establish class mapping and detector quality on a development sequence subset.
 2. Partition by *video sequence*, not random frames. Keep held-out videos untouched during architecture/threshold selection. If val is used for exploratory smoke tests, reserve an independent split (e.g. labeled test-dev) for final evaluations.
 3. Sweep thresholds/intervals on dev clips to approach target detector budgets 25%, 50%, 75%; match **measured GPU ms/frame** for any claim about compute efficiency. The development `sweep` grids intervals and thresholds. Use `analyze --matched-gpu` on selected runs to enforce a declared tolerance on measured GPU ms/input frame.
-4. Run the frozen policy on held-out sequences; report weighted/unweighted summaries and sequence-cluster uncertainty intervals.
+4. Run the frozen settings on the held-out sequence. Report the paired differences per session. Sequence-level uncertainty intervals require additional independent sequences.
 5. Preserve every object missed entirely. Report event detection within 0,1,3,5 frames and mean/percentile delay *conditional on discovery* separately.
 6. Stratify sequences by quiet, dense, fast pan, newly entering objects, occlusion. Show failure cases, not just successes.
 

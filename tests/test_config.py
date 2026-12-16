@@ -14,6 +14,7 @@ def test_reference_is_executable():
     assert config['windows']['qualification'][0]['end'] == 30
     assert len(config['policies']) == 5
     assert config['comparison']['policies'] == ['full', 'fixed', 'predictive']
+    assert config['comparison']['repeats'] == 1
 
 
 def test_compiled_backbone_requires_untimed_warmup(tmp_path):
@@ -73,6 +74,6 @@ def test_rejects_unusable_campaign_before_start(tmp_path, comparison):
 
 def test_duplicate_keys_do_not_override_the_frozen_protocol(tmp_path):
     path = tmp_path / 'campaign.yaml'
-    path.write_text(CONFIG.read_text().replace('  repeats: 3', '  repeats: 3\n  repeats: 1'))
+    path.write_text(CONFIG.read_text().replace('  repeats: 1', '  repeats: 1\n  repeats: 2'))
     with pytest.raises(ValueError, match='Duplicate configuration key.*repeats'):
         load_config(path)

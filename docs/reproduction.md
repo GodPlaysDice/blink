@@ -9,7 +9,7 @@ make verify
 make plan
 ```
 
-The first command builds the CPU environment on a fresh checkout and runs the five-policy synthetic fixture. The setup also runs the regression tests. To run those again, use `make test`. The plan command prints the model, exact development frames, policy settings and repeat order without accessing a GPU or starting inference.
+The first command builds the CPU environment on a fresh checkout and runs the five-policy synthetic fixture. The setup also runs the regression tests. To run those again, use `make test`. The plan command prints the model, exact development frames, policy settings and execution order without accessing a GPU or starting inference.
 
 ## Qualify a Linux NVIDIA machine
 
@@ -30,7 +30,7 @@ Keep the qualification run directory printed by the last command. Its report rec
 .venv/bin/blink compare --config configs/reference.yaml --qualification runs/qualify
 ```
 
-If qualification produced a different path, pass that path. Omitting `--qualification` lets the command qualify the GPU first. The reference comparison runs full detection, fixed every four frames, and predictive dispatch for three rotated repeats. The development window is frames 1 through 180 of `uav0000137_00458_v`. Inspect `plan.json`, `campaign.json`, and `comparison.csv` in the printed campaign directory. Preserve the directory and tag or record the Git commit alongside it. The registered held-out window is on a separate sequence. Use `--group heldout` only with settings already selected on development data.
+If qualification produced a different path, pass that path. Omitting `--qualification` lets the command qualify the GPU first. The reference comparison runs full detection, fixed every four frames, and predictive dispatch once each. These three runs also cover the matrix baseline. The [Team 43 single-pass study](one_pass.md) covers both operators and the full schedule. The development window is frames 1 through 180 of `uav0000137_00458_v`. Inspect `plan.json`, `campaign.json`, and `comparison.csv` in the printed campaign directory. Preserve the directory and tag or record the Git commit alongside it. The registered held-out window is on a separate sequence. Use `--group heldout` only with settings already selected on development data.
 
 The `sweep` command evaluates the development calibration grid. For an equal-compute claim, compare the **selected** fixed and predictive run directories with `blink analyze FIXED_RUN PREDICTIVE_RUN --matched-gpu --tolerance 0.05`. The ordinary three-policy comparison reports measured costs and quality differences.
 

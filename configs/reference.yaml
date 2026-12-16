@@ -30,7 +30,7 @@ policies:
   - {name: predictive, novelty_threshold: 0.04, uncertainty_threshold: 0.60, max_refresh: 12}
 comparison:
   policies: [full, fixed, predictive]
-  repeats: 3
+  repeats: 1
   # Relative difference in measured GPU-forward milliseconds per input frame.
   gpu_match_tolerance: 0.05
 sweep:

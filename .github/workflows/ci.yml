@@ -76,15 +76,19 @@ jobs:
           cd "$RUNNER_TEMP"
           wheel-env/bin/pip check
           wheel-env/bin/blink compare --dry-run > wheel-plan.json
-          wheel-env/bin/python -c 'import json; assert json.load(open("wheel-plan.json"))["runs"] == 9'
-      - name: Preview the GCP comparison
+          wheel-env/bin/python -c 'import json; assert json.load(open("wheel-plan.json"))["runs"] == 3'
+      - name: Preview the default comparison and detector matrix
         run: |
           .venv/bin/blink compare --config configs/reference.yaml --dry-run > runs/plan.json
+          .venv/bin/blink matrix --config configs/reference.yaml --dry-run > runs/matrix-plan.json
           python - <<'PY'
           import json
           plan = json.load(open('runs/plan.json'))
-          assert plan['frames_per_run'] == 180 and plan['runs'] == 9, plan
-          assert len({tuple(block['order']) for block in plan['schedule']}) == 3
+          assert plan['frames_per_run'] == 180 and plan['runs'] == 3, plan
+          assert plan['schedule'] == [{'repeat': 1, 'order': ['full', 'fixed', 'predictive']}]
+          matrix = json.load(open('runs/matrix-plan.json'))
+          assert matrix['repeats'] == 1 and matrix['runs'] == 24
+          assert len({(job['variant'], job['policy']) for job in matrix['jobs']}) == 24
           PY
 
   gpu-dependency-resolution:

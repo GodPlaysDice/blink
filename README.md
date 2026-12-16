@@ -3,6 +3,10 @@
 **Columbia University · COMS 6998 High-Performance Machine Learning · Fall 2026**  
 **Team 43:** Bo Kizildag (bk2838) and Alex Sun (as7515)
 
+**[Team 43 single-pass study](docs/one_pass.md)**
+
+Bo and Alex each run 46 configurations once on their own GPU. Each session includes 37 development runs, 6 held-out runs and 3 paced replays. The three baseline runs count toward the 24-run detector matrix. Warm-ups, qualification, smoke checks and diagnostic traces are separate.
+
 ## What we're building
 
 We are testing whether a lightweight scene predictor can reduce expensive GPU object-detection calls on aerial video without losing important objects or detecting them too late.
@@ -18,7 +22,7 @@ make verify
 make plan
 ```
 
-From a clean checkout, this installs the CPU environment, runs the tests, and exercises all five policies on generated frames. Each run is validated and rescored. The plan prints the named clips, model, and order of the first nine development runs. Synthetic output establishes software correctness. Measured VisDrone results require a qualified GPU. The [verification guide](docs/verification.md) describes each release check and the evidence it produces.
+From a clean checkout, this installs the CPU environment, runs the tests, and exercises all five policies on generated frames. Each run is validated and rescored. The plan prints the named clips, model, and order of the three baseline runs. Synthetic output establishes software correctness. Measured VisDrone results require a qualified GPU. The [verification guide](docs/verification.md) describes each release check and the evidence it produces.
 
 After qualification, `blink performance RUN_DIRECTORY` reports where each policy spends time. `blink profile-pipeline` captures the same decision loop across multiple frames. See the [GPU profiling procedure](docs/performance.md) for commands and measurement boundaries.
 
@@ -31,13 +35,14 @@ make qualify
 .venv/bin/blink compare --config configs/reference.yaml --qualification runs/qualify
 ```
 
-Use the qualification directory printed on your machine. Qualification executes the real detector for three warm-ups and 30 scored frames. The development comparison measures full detection, fixed every fourth frame, and predictive scheduling on the same 180 frames over three repetitions. The five-class pilot uses pretrained TorchVision weights. Keep the run bundle and its commit ID with every reported result.
+Use the qualification directory printed on your machine. Qualification executes the real detector for three warm-ups and 30 scored frames. The development comparison measures full detection, fixed every fourth frame, and predictive scheduling once each on the same 180 frames. The five-class pilot uses pretrained TorchVision weights. Keep the run bundle and its commit ID with every reported result.
 
 ## Benchmark detector optimizations
 
 Start with the same NVIDIA host, dataset and reference config as the policy
 comparison. Use a single variant per invocation on a short-lived machine.
-The baseline below is the first nine runs of the matrix. Count them once.
+The baseline below covers the same three configurations as the reference
+comparison. If you already have those results on this GPU, skip the baseline command.
 
 ```bash
 .venv/bin/blink matrix --dry-run
@@ -50,18 +55,14 @@ matrix qualifies once in its own output directory. It validates the reference
 model, data and device before measuring and checks every run against that
 environment. A dry run needs neither a GPU nor the dataset.
 
-The default plan takes the repeat count from `comparison.repeats`. That gives
-**72 runs** on the reference config. Use `--repeats 1` for a 24-run screen.
-Within each variant, the three passes visit the policies in this order.
+The reference config sets `comparison.repeats` to 1. The matrix runs each of
+eight execution settings under Full, Fixed and Predictive once, for **24 runs**.
+Use `--policy` and `--run` to select a subset. Save `--group heldout` for the
+frozen comparison.
 
-| Pass | First | Second | Third |
-| --- | --- | --- | --- |
-| 1 | full | fixed | predictive |
-| 2 | fixed | predictive | full |
-| 3 | predictive | full | fixed |
-
-The variant order reverses on alternate passes. Repeat `--policy` or `--run`
-to select a subset. Save `--group heldout` for the frozen comparison.
+For separate studies, `--repeats N` overrides the matrix pass count.
+Additional passes rotate the policy order and reverse the variant order on
+alternate passes.
 
 | Variant | Change from FP32, float upload and eager execution |
 | --- | --- |
