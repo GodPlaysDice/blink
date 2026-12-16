@@ -5,6 +5,10 @@
 
 **[Team 43 single-pass study](docs/one_pass.md)**
 
+Download the [Colab notebook](notebooks/Blink_One_Pass.ipynb) and upload it to Colab. Save the [interactive HPML lab](docs/Blink_HPML_Lab.html) and open it in a browser. The lab reads local measurements. Cell 15 of the notebook logs verified results to the shared W&B project after the first three runs and after the last block.
+
+Both people should use the same benchmark revision. The notebook includes [7a4882e](https://github.com/GodPlaysDice/blink/commit/7a4882ee9af65a70bcee1f3d1d4a0cb45a701f8f). Use that revision on GCP when comparing with the notebook.
+
 Bo and Alex each run 46 configurations once on their own GPU. Each session includes 37 development runs, 6 held-out runs and 3 paced replays. The three baseline runs count toward the 24-run detector matrix. Warm-ups, qualification, smoke checks and diagnostic traces are separate.
 
 ## What we're building
