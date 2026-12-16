@@ -15,9 +15,15 @@ Bo and Alex each run the entire study once. Use the same release and the same W&
 
 The reference already covers the first three matrix entries. The standalone sweep, compare and full matrix commands are alternatives for development work. Do not add them to this schedule.
 
+## Choose a GPU for Colab or GCP
+
+Use **L4** for the full study, or **A100** if available. Match GPU models across operators when possible. Run all seven eight-frame checks before measuring the execution variants.
+
+**Why GPU choice matters.** C, AC, BC and ABC compile the detector backbone with `torch.compile`. Those four variants account for 12 development runs across Full, Fixed and Predictive. The default [PyTorch compiler](https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/torch.compiler.html) uses Triton on NVIDIA GPUs. [Triton 3.7.1](https://github.com/triton-lang/triton/blob/v3.7.1/README.md#compatibility) lists compute capability 8.0 or higher. [NVIDIA](https://developer.nvidia.com/cuda/gpus) lists L4 at 8.9, A100 at 8.0 and T4 at 7.5. Use T4 for exploratory eager runs only. Keep those results separate if you switch GPUs.
+
 ## Start in Colab
 
-Use **Blink_One_Pass.ipynb** in separate GPU runtimes. Choose a T4 if available, or an L4 or A100. Keep one GPU UUID per comparison. Run the code cells one at a time, choose your name in cell 3 and keep the ZIP from cell 5. Expect Full to call the detector 180 times, Fixed 45 times and Predictive a measured number of times. The first checkpoint contains 540 frame evaluations. Save each operator’s ZIP and elapsed time separately.
+Use **Blink_One_Pass.ipynb** in separate GPU runtimes. Keep one GPU UUID per comparison. If you switch before locking the study, requalify and start a new development session. Run the code cells one at a time, choose your name in cell 3 and keep the ZIP from cell 5. Expect Full to call the detector 180 times, Fixed 45 times and Predictive a measured number of times. The first checkpoint contains 540 frame evaluations. Save each operator’s ZIP and elapsed time separately.
 
 Prepare a shared private [Weights & Biases](https://docs.coreweave.com/products/wandb/quickstart) project, with both accounts having write access. Use the same team slug and project name on both machines. The default project is `blink-team43`. Cell 15 sends the current verified results. Use it at the first checkpoint and after cell 14. Each of you supplies your own key privately through a Colab secret named `WANDB_API_KEY` or the masked prompt. Never paste a key into the notebook or the repository.
 

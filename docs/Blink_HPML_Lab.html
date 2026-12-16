@@ -176,7 +176,7 @@ input[type=checkbox]{accent-color:var(--teal)}
 </div></div>
 <div class="cols">
 <div class="panel stack"><div class="kicker">Colab / Both operators</div><h2>First checkpoint</h2><ol>
-<li>Upload <b>Blink_One_Pass.ipynb</b>. Prefer matching T4 runtimes if available. L4 and A100 can also run the pilot.</li>
+<li>Upload <b>Blink_One_Pass.ipynb</b>. Choose an <b>L4</b> or <b>A100</b> from the start. Match GPU models when possible. T4 falls below the <a href="https://github.com/triton-lang/triton/blob/v3.7.1/README.md#compatibility" target="_blank" rel="noopener">supported range for Triton</a>, used by C, AC, BC and ABC.</li>
 <li>Run code cells 1–5 in sequence. Choose Bo or Alex in cell 3. Keep one GPU UUID throughout your own session. Confirm the environment and the 30 qualification calls.</li>
 <li>Save your ZIP, GPU model and elapsed time. Cell 5 should show 540 frame evaluations.</li>
 <li>Run cell 15 in Online mode for the first three W&amp;B records. Resume at cell 6.</li></ol>
