@@ -35,41 +35,63 @@ Use the qualification directory printed on your machine. Qualification executes 
 
 ## Benchmark detector optimizations
 
-Use the same NVIDIA environment, dataset and YAML as the policy benchmark.
+Start with the same NVIDIA host, dataset and reference config as the policy
+comparison. Use a single variant per invocation on a short-lived machine.
+The baseline below is the first nine runs of the matrix. Count them once.
 
 ```bash
 .venv/bin/blink matrix --dry-run
-.venv/bin/blink matrix
-.venv/bin/blink matrix --policy full
-.venv/bin/blink matrix --policy predictive --run baseline --run ABC
+.venv/bin/blink matrix --qualification runs/qualify --run baseline --out runs/reference
+.venv/bin/blink matrix --qualification runs/qualify --run B --out runs/byte-upload
 ```
 
-The default runs `full`, `fixed`, and `predictive` once for each of eight detector
-variants. A enables AMP for the forward pass. B uploads `uint8` pixels and
-converts them to normalized FP32 on CUDA. C compiles only the detector backbone.
-The run labels are `baseline`, `A`, `B`, `C`, `AB`, `AC`, `BC`, and `ABC`.
-The baseline uses FP32 forward, FP32 upload, and eager execution.
+Use the directory printed by `qualify`. If you omit `--qualification`, the
+matrix qualifies once in its own output directory. It validates the reference
+model, data and device before measuring and checks every run against that
+environment. A dry run needs neither a GPU nor the dataset.
 
-Use repeatable `--policy` and `--run` options to select subsets, `--repeats` for
-repeated measurements, and `--group heldout` for held-out clips. Use `--config`
-to change the clip windows, pacing, FPS, or warmup consistently across the study.
-The reference config uses unpaced replay and three warmup calls. Warmup stays
-outside the measured frame latency and energy window. A new shape in a later
-clip may trigger compilation during the run, so use a single window or
-consistent frame sizes for steady-state comparisons.
+The default plan takes the repeat count from `comparison.repeats`. That gives
+**72 runs** on the reference config. Use `--repeats 1` for a 24-run screen.
+Within each variant, the three passes visit the policies in this order.
 
-Each invocation writes a fresh matrix directory (by default `runs/matrix`).
-`matrix.csv` adds one row per completed run. `matrix.json` records the plan and
-completion status, and the per-run bundles contain timings, predictions, and
-energy details. The CSV uses these definitions:
+| Pass | First | Second | Third |
+| --- | --- | --- | --- |
+| 1 | full | fixed | predictive |
+| 2 | fixed | predictive | full |
+| 3 | predictive | full | fixed |
+
+The variant order reverses on alternate passes. Repeat `--policy` or `--run`
+to select a subset. Save `--group heldout` for the frozen comparison.
+
+| Variant | Change from FP32, float upload and eager execution |
+| --- | --- |
+| A | Automatic mixed precision during the forward pass |
+| B | Upload bytes, then convert to normalized FP32 on the GPU |
+| C | Compile only the backbone |
+| AB, AC, BC, ABC | Combine the indicated changes |
+
+Each job gets a fresh detector. The three reference warm-ups precede latency
+and energy measurement. Keep image sizes consistent and check for recompilation
+when evaluating C. If a job fails, `matrix.json` marks the batch failed and lists
+the completed runs. Preserve the failed attempt and rerun the affected block
+in a fresh directory. Keep profiled runs separate.
+
+The CSV now uses the same metric names as `compare`. Each row identifies the
+policy, variant, repeat and execution settings. Read the original bundle in
+`<matrix directory>/<policy>/<run>` for the per-frame journal and manifest.
 
 | Column | Meaning |
 | --- | --- |
-| overall latency, p95 latency | Mean and 95th percentile input-frame latency in milliseconds |
-| boxes | Total output boxes across scored frames, including propagated boxes |
-| detector calls | Calls on scored frames, excluding warmup |
-| GPU power usage | Average GPU board watts over the scored intervals, calculated as measured joules divided by their total duration. Empty when energy telemetry is unavailable. |
-| accuracy | Pilot detection F1 on the configured classes and IoU threshold, on a 0–1 scale |
+| `mean_latency_ms`, `p50_latency_ms`, `p95_latency_ms` | Input to result-ready wall time |
+| `gpu_detector_ms_per_frame` | GPU forward time divided by all scored frames |
+| `detector_calls`, `calls_fraction` | Scored calls and their fraction of input frames |
+| `gt_precision_pilot`, `gt_recall_pilot`, `gt_f1_pilot` | Pilot quality at IoU 0.50 on the configured classes |
+| `new_objects_confirmed_recall_3f`, `new_objects_eligible_3f` | Fraction confirmed within three frames and the eligible entrant count. Also reported for 0, 1 and 5 frames. |
+| `new_objects_never_confirmed`, `mean_new_object_confirmed_delay_frames` | Missed entrants and conditional delay among confirmed entrants |
+| `gpu_board_power_w`, `gpu_joules_per_frame` | Mean board watts and energy per scored input frame. Unavailable readings are blank. |
+
+Only compare energy with a consistent sensor and no observed competing GPU
+process. GPU board energy alone cannot establish aircraft battery life.
 
 For individual runs or a pipeline profile, `model.precision` accepts `fp32` or
 `amp`, `model.upload_dtype` accepts `fp32` or `uint8`, and

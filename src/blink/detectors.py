@@ -1,10 +1,12 @@
 """Detector adapters with explicit CPU wall and completed CUDA timing."""
 from __future__ import annotations
+from contextlib import redirect_stdout
 from dataclasses import dataclass
 from functools import partial
 import hashlib
 import io
 from pathlib import Path
+import sys
 from time import perf_counter
 from urllib.parse import urlparse
 import cv2
@@ -23,7 +25,6 @@ class DetectorTiming:
     detect_call_ms: float = 0.0
     gpu_input_conversion_ms: float = 0.0
     upload_bytes: int = 0
- 
 
 
 class ToyDetector:
@@ -64,8 +65,10 @@ def _builtin_weight_digest(torch, weights) -> str:
     if not 8 <= len(prefix) <= 64 or any(c not in '0123456789abcdef' for c in prefix):
         raise ValueError(f'The selected weights have no published hash in {filename}')
     if not weight_path.is_file():
-        torch.hub.load_state_dict_from_url(weights.url, check_hash=True,
-                                       map_location='cpu', weights_only=True)
+        # Torch Hub prints its download notice to stdout, reserved for CLI JSON.
+        with redirect_stdout(sys.stderr):
+            torch.hub.load_state_dict_from_url(weights.url, check_hash=True,
+                                               map_location='cpu', weights_only=True)
     digest = sha256(weight_path)
     if not digest.startswith(prefix):
         raise ValueError(f'Weight file failed SHA-256 verification: {weight_path}')
@@ -196,7 +199,7 @@ class TorchvisionDetector:
         if self.device == 'cuda':
             self.torch.cuda.synchronize()  # complete H2D before timing inference
         return tensor
-    
+
     def _convert_input(self, tensor):
         converted = tensor.float() / 255.0
         self.torch.cuda.synchronize()

@@ -118,7 +118,7 @@ def validate_config(cfg: dict, path: str | Path) -> dict:
         raise ValueError('Held-out sequences must be disjoint from development and qualification')
 
     run = _mapping(cfg['run'], ('warmup', 'fps', 'paced', 'tracker_max_age'))
-    _positive_int(run['warmup'], 'warmup', minimum=0)
+    _positive_int(run['warmup'], 'warmup', minimum=1 if backbone == 'compiled' else 0)
     _positive_int(run['tracker_max_age'], 'tracker_max_age')
     _number(run['fps'], 'fps')
     if run['fps'] == 0 or type(run['paced']) is not bool:

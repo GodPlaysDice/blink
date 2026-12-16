@@ -193,13 +193,19 @@ def _row(path, m):
         row[k] = p[k]
     for k in ('gpu_detector_ms_per_frame', 'cpu_prediction_gate_ms_per_frame',
               'cpu_tracking_gate_ms_per_frame', 'offline_effective_fps', 'peak_gpu_memory_mb',
-              'mean_latency_ms', 'p95_latency_ms', 'paced_deadline_miss_fraction', 'run_dataset_wall_s'):
+              'mean_latency_ms', 'p50_latency_ms', 'p95_latency_ms',
+              'paced_deadline_miss_fraction', 'run_dataset_wall_s'):
         row[k] = m.get(k)
     confirmed = quality['events']['entrants']['detector_confirmed']
-    row['new_objects_confirmed_recall_3f'] = confirmed['event_recall_3f']
+    row['new_objects'] = confirmed['eligible']
+    for horizon in (0, 1, 3, 5):
+        row[f'new_objects_confirmed_recall_{horizon}f'] = confirmed[f'event_recall_{horizon}f']
+        row[f'new_objects_eligible_{horizon}f'] = confirmed[f'eligible_{horizon}f']
+    row['p95_new_object_confirmed_delay_frames'] = confirmed['p95_detected_delay_frames']
     row['new_objects_never_confirmed'] = confirmed['never_detected']
     row['mean_new_object_confirmed_delay_frames'] = confirmed['mean_detected_delay_frames']
     row['energy_status'] = m['energy']['status']
+    row['energy_method'] = m['energy'].get('method')
     row['energy_process_check'] = m['energy'].get('process_check', 'unknown')
     row['gpu_joules_per_frame'] = m['energy']['joules_per_frame']
     return row

@@ -16,6 +16,23 @@ def test_reference_is_executable():
     assert config['comparison']['policies'] == ['full', 'fixed', 'predictive']
 
 
+def test_compiled_backbone_requires_untimed_warmup(tmp_path):
+    config = yaml.safe_load(CONFIG.read_text())
+    path = tmp_path / 'config.yaml'
+    config['run']['warmup'] = 0
+    path.write_text(yaml.safe_dump(config))
+    assert load_config(path)['run']['warmup'] == 0
+
+    config['model']['backbone_mode'] = 'compiled'
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match='warmup'):
+        load_config(path)
+
+    config['run']['warmup'] = 1
+    path.write_text(yaml.safe_dump(config))
+    assert load_config(path)['model']['backbone_mode'] == 'compiled'
+
+
 @pytest.mark.parametrize('defect', ['leak', 'invalid_window', 'duplicate_policy', 'unknown_method',
                                     'missing_weight', 'wrong_class_map', 'typo', 'empty_grid'])
 def test_bad_configs_fail_explicitly(tmp_path, defect):

@@ -54,7 +54,9 @@ def make_parser() -> argparse.ArgumentParser:
     matrix.add_argument('--group', choices=['development', 'heldout'], default='development')
     matrix.add_argument('--policy', action='append', help='Select a configured policy (repeatable)')
     matrix.add_argument('--run', action='append', choices=VARIANTS, help='Select a variant (repeatable)')
-    matrix.add_argument('--repeats', type=int, default=1, help='Repetitions per combination')
+    matrix.add_argument('--repeats', type=int, help='Passes per combination (default: comparison.repeats)')
+    matrix.add_argument('--qualification', type=Path,
+                        help='Qualification from this GPU (otherwise qualify automatically)')
     matrix.add_argument('--dry-run', action='store_true', help='Print the plan without running the GPU')
     for name, help_text in (
             ('qualify', 'Qualify the current GPU on the 30-frame VisDrone pilot'),
@@ -357,7 +359,8 @@ def main(argv: list[str] | None = None) -> None:
             config = load_config(args.config or _reference_config())
             result = benchmark_matrix(config, args.data, args.out, group=args.group,
                                       policies=args.policy, variants=args.run,
-                                      repeats=args.repeats, dry_run=args.dry_run)
+                                      repeats=args.repeats, dry_run=args.dry_run,
+                                      qualification=args.qualification)
         elif args.command in ('compare', 'qualify'):
             from .campaign import compare, qualify
             from .config import load_config

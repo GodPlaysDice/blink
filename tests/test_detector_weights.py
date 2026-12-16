@@ -1,12 +1,33 @@
 import hashlib
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from blink.detectors import TorchvisionDetector
+from blink.detectors import TorchvisionDetector, _builtin_weight_digest
 from blink.campaign import qualify
+
+
+def test_first_download_keeps_stdout_valid_json(tmp_path, capsys):
+    payload = b'example weights'
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / 'checkpoints' / f'pilot-{digest[:8]}.pth'
+    weights = SimpleNamespace(url=f'https://download.pytorch.org/models/{path.name}')
+
+    def download(url, *, check_hash, map_location, weights_only):
+        assert url == weights.url and check_hash and weights_only and map_location == 'cpu'
+        print(f'Downloading: "{url}" to {path}')
+        path.parent.mkdir()
+        path.write_bytes(payload)
+
+    hub = SimpleNamespace(get_dir=lambda: tmp_path, load_state_dict_from_url=download)
+    actual = _builtin_weight_digest(SimpleNamespace(hub=hub), weights)
+    print(json.dumps({'checkpoint_hash': actual}))
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {'checkpoint_hash': digest}
+    assert 'Downloading:' in output.err
 
 
 @pytest.mark.parametrize('score_cutoff', [0.0, 0.01, 0.05, 0.4])
@@ -44,6 +65,7 @@ def test_custom_checkpoint_identity_and_native_score_cutoff(monkeypatch, tmp_pat
     if score_cutoff > 0.05:
         assert model.roi_heads.score_thresh == 0.05
 
+
 def test_compilation_wraps_only_backbone(monkeypatch, tmp_path):
     checkpoint = tmp_path / 'model.pth'
     checkpoint.write_bytes(b'checkpoint')
@@ -60,7 +82,8 @@ def test_compilation_wraps_only_backbone(monkeypatch, tmp_path):
     detector = TorchvisionDetector(device='cuda', checkpoint=str(checkpoint), backbone_mode='compiled')
     compile_backbone.assert_called_once_with(original_backbone)
     assert detector.model is model and model.backbone is compile_backbone.return_value
-    
+
+
 def test_pinned_checkpoint_mismatch_stops_before_loading_or_allocating(monkeypatch, tmp_path):
     checkpoint = tmp_path / 'model.pth'
     checkpoint.write_bytes(b'new checkpoint')
