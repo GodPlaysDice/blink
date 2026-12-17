@@ -76,7 +76,7 @@ def restore():
     )
 
 
-def setup():
+def setup(*, solo=False):
     restore()
     check(
         platform.system() == "Linux" and platform.machine() == "x86_64",
@@ -119,6 +119,10 @@ def setup():
             [uv, "python", "find", "--managed-python", "3.11"], text=True
         ).strip()
     subprocess.run(["bash", "scripts/setup.sh", "gpu"], cwd=REPO, env=env, check=True)
+    if solo:
+        subprocess.run(
+            [str(PY), str(HERE / "solo.py"), "preflight"], cwd=REPO, env=env, check=True
+        )
     subprocess.run(
         [str(PY), "-m", "blink", "download", "--split", "val"],
         cwd=REPO,
@@ -203,11 +207,12 @@ def export():
 
 def plan():
     print("Blink • one pass per setting • " + SHA[:7])
-    print("Each person runs the same protocol. Choose Bo or Alex at qualification.")
-    print("setup → qualify Bo OR qualify Alex → baseline (3) → profile")
+    print("Solo study: setup solo → qualify Bo → baseline (3) → W&B → smoke → profile")
+    print("For the separate paired protocol use setup and qualify with your own name.")
     print("controls (2) → ablations (2) → sweep (9 new, 5 reused)")
     print("smoke before each of A, B, C, AB, AC, BC, ABC → 7 × 3 = 21")
-    print("Profile the agreed B or C. Bo freezes, Alex imports that exact frozen.json.")
+    print("Solo: use solo.py choose, profile B or C, then freeze your own selection.")
+    print("Paired study only: Alex imports the shared frozen.json.")
     print("heldout (6) → paced (3) → summary → W&B sync → export")
     print("37 development + 6 held-out + 3 paced = 46 per person. Diagnostics excluded.")
 
@@ -255,7 +260,8 @@ def launch():
     if s == "restore":
         return restore()
     if s == "setup":
-        return setup()
+        check(args.arg in (None, "solo"), "Use setup or setup solo.")
+        return setup(solo=args.arg == "solo")
     restore()
     check(PY.exists(), "Run setup first.")
     if Path(sys.prefix).resolve() != (REPO / ".venv").resolve():
@@ -278,7 +284,7 @@ def experiment(s, arg, reason=None, retry=False):
     cfg = load_config(REPO / "configs/reference.yaml")
     # Keep the Git checkout untouched. Every command uses the session protocol.
     cfg["comparison"]["repeats"] = 1
-    RUNS.mkdir(exist_ok=True)
+    RUNS.mkdir(parents=True, exist_ok=True)
 
     def command(*args, log=None):
         print("blink", " ".join(map(str, args)), flush=True)
@@ -879,6 +885,11 @@ def experiment(s, arg, reason=None, retry=False):
                 operator == "Bo",
                 "Alex imports Bo’s frozen.json so both confirm the exact same settings.",
             )
+            if (session / "selection.json").exists():
+                from solo import review
+
+                selected = review(session, "ready")
+                check(arg == selected["variant"], "Use the saved single-operator selection.")
             check(
                 arg in ("B", "C") and completed("baseline") and completed(arg),
                 "Choose a verified single FP32 change, B or C.",

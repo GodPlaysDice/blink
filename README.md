@@ -3,13 +3,13 @@
 **Columbia University · COMS 6998 High-Performance Machine Learning · Fall 2026**  
 **Team 43:** Bo Kizildag (bk2838) and Alex Sun (as7515)
 
-**[Team 43 single-pass study](docs/one_pass.md)**
+## Independent study
 
-Download the [Colab notebook](notebooks/Blink_One_Pass.ipynb) and upload it to Colab. Save the [interactive HPML lab](docs/Blink_HPML_Lab.html) and open it in a browser. The lab reads local measurements. Cell 15 of the notebook logs verified results to the shared W&B project after the first three runs and after the last block.
+Bo uses the [solo notebook](notebooks/Blink_Solo.ipynb), [Colab and GCP instructions](docs/solo.md) and [interactive HPML lab](docs/Blink_Solo_Lab.html). Download the notebook to upload to Colab. Save the HTML file and open it locally to explore the pipeline and read actual measurements. The notebook embeds [benchmark 7a4882e](https://github.com/GodPlaysDice/blink/commit/7a4882ee9af65a70bcee1f3d1d4a0cb45a701f8f) with the solo launcher.
 
-Both people should use the same benchmark revision. The notebook includes [7a4882e](https://github.com/GodPlaysDice/blink/commit/7a4882ee9af65a70bcee1f3d1d4a0cb45a701f8f). Use that revision on GCP when comparing with the notebook.
+Use one L4 or A100 for 37 development, 6 held-out and 3 paced replays. The first three runs also serve as the reference row of the detector matrix. Qualification, smoke checks and profiling are separate. Run cells **1–5 → 15 → 9 → 6–8 → 10–14 → 15**. Cell 15 verifies and logs to W&B. Cell 12 freezes the choice from this session alone.
 
-Bo and Alex each run 46 configurations once on their own GPU. Each session includes 37 development runs, 6 held-out runs and 3 paced replays. The three baseline runs count toward the 24-run detector matrix. Warm-ups, qualification, smoke checks and diagnostic traces are separate.
+The separate [paired protocol](docs/one_pass.md), [original notebook](notebooks/Blink_One_Pass.ipynb) and [paired lab](docs/Blink_HPML_Lab.html) remain available for sessions using a shared lock. Keep independent studies separate.
 
 ## What we're building
 
