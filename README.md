@@ -2,6 +2,7 @@
 
 **Columbia University · COMS 6998 High-Performance Machine Learning · Fall 2026**  
 **Team 43:** Bo Kizildag (bk2838) and Alex Sun (as7515)
+
 **Dashboard Link:** https://forge.coreweave.com/wandb/as7515-columbia-university/blink
 
 ## What we're building
