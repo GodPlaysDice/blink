@@ -4,6 +4,7 @@
 **Team 43:** Bo Kizildag (bk2838) and Alex Sun (as7515)
 
 **Dashboard Link:** https://forge.coreweave.com/wandb/as7515-columbia-university/blink
+
 Note: Some views are not viewable because their associated statistics are not time-indexed, e.g. the latency of a full run and other summation statistics
 
 ## What we're building
