@@ -1,0 +1,72 @@
+\section{A one-frame shift and a 71-frame confirmation gap}
+\vspace{3pt}
+\fig{car91}{fig:sequence}{\textbf{Car 91 in the source video.} Each panel shows the same location in the VisDrone video~\cite{visdrone}. The yellow rectangle is the ground-truth annotation for car 91. The two center images are consecutive frames.}
+\vspace{5pt}
+\fig{entrant}{fig:entrant}{\textbf{A missed opportunity at frame 102.} Ticks are detector calls, diamonds are first fresh matches and numbers in parentheses give delay from entry. The batch 1 timeline covers frames 85--178. The same first-match times recur in all three batches.}
+\vspace{5pt}
+\noindent\begin{minipage}{\linewidth}
+\captionof{table}{\textbf{Refresh counts and first confirmations.} Each row groups settings with identical counts and outcomes in all three batches. The three trigger counts exclude initialization. The last columns show first matches for the three confirmed entrants. Parentheses give entry frames.}\label{tab:events}
+\vspace{3pt}\centering\footnotesize
+\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}lrrrrrrr@{}}
+\toprule
+Policy & Settings & Calls & Novelty & Uncertainty & Cap & Car 63 (54) & Car 91 (94) & Moto 98 (156)\\
+\midrule
+\csname @@input\endcsname events.tex
+\bottomrule
+\end{tabular*}
+\end{minipage}
+\cols
+\subsection{A precision change shifts the schedule}
+Car 91 enters at frame 94 (Fig.~\ref{fig:sequence}). With \base{}, uncertainty reaches 0.605 on frame 90. The 12-frame cap triggers a refresh on frame 102, when \pred{} confirms the car eight frames after entry.
+
+With autocast (A), the schedule first differs at frame 31. Uncertainty reaches 0.650 on frame 89, moving the capped refresh to frame 101. On frame 102, novelty is 0.018 and uncertainty is 0.382. Both fall below threshold. \pred{} skips the frame, while \full{} using the same precision detects the car.
+
+With A, a propagated box overlaps the car at entry. The first fresh match comes at frame 173. Despite one extra call, confirmation delay rises from eight to 79 frames (Fig.~\ref{fig:entrant}, Table~\ref{tab:events}).
+
+\subsection{Interpreting the gap}
+At 15~Hz, 71 frames span 4.73~s of video, or $71v/15$ meters of travel at constant speed $v$ in m/s. Reaction distance also depends on processing and control. Estimating endurance or coverage requires onboard and propulsion power.
+
+All three first detections by \full{} fall on multiples of three. A periodic grid with that offset covers them but omits initialization on frame 1. Establishing a scheduling advantage requires matched GPU budgets and multiple offsets on unseen clips. Replaying both schedules at one precision would separate timing effects from changes in detector output.
+
+\section{Conclusion}
+In FP32, Blink matched the timing of three first detections with one-third of the calls. Yet with byte uploads, all 3,054 measured skips across both scheduled policies took longer than full detection. With BC, Blink spent 66.94~ms on motion estimation before it decided whether to detect. Its entire tracking budget was 11.63~ms.
+
+The previous frame's box count could let a scheduler decide earlier. When tracking is expensive, it could run the detector directly. When tracking is cheap, uncertainty or scene change may still warrant a fresh observation. The key is to estimate the cost of prediction before paying it.
+\closecols
+
+\clearpage
+\appendix
+\section{Timing variation and reproducibility}
+\noindent\begin{minipage}{\linewidth}
+\captionof{table}{\textbf{Variation and timing boundaries.} Mean $\pm$ sample SD uses three replay means. We average each latency percentile over replays. CUDA includes zeros for skips. Board power is energy divided by elapsed counter time. Active time excludes warm-up.}\label{tab:tails}
+\vspace{3pt}\centering\small
+\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}lrrrrrrr@{}}
+\toprule
+Policy & Setting & Calls & Mean (ms) & p50 (ms) & p95 (ms) & CUDA (ms) & Board (W) & Active (s)\\
+\midrule
+\csname @@input\endcsname tails.tex
+\bottomrule
+\end{tabular*}
+\end{minipage}
+\par\vspace{9pt}
+\noindent\textbf{Project resources.} \link{https://github.com/GodPlaysDice/blink}{Implementation and documentation}\quad
+\link{https://github.com/GodPlaysDice/blink/commit/e5ef24c9535beb9917e119ea875f4d4170d98fb2}{Benchmark source}\quad
+\link{https://forge.coreweave.com/wandb/as7515-columbia-university/blink}{Experiment dashboard}
+\cols
+\subsection{Benchmark provenance}
+Batch 1 used one L4. Batches 2 and 3 used another. Each ran \full{}, \fixed{}, then \pred{}, with settings \base{}, A, B, C, AB, AC, BC and ABC in that order. This order may confound settings with cache effects or temporal drift.
+
+We verified 72 unique IDs and the digests of manifests, metrics and timings. All runs share input and weight hashes. The package hash matches Python and HTML in \code{src/blink} at \link{https://github.com/GodPlaysDice/blink/tree/e5ef24c9535beb9917e119ea875f4d4170d98fb2/src/blink}{\code{e5ef24c}}. The manifests omit Git revision IDs, so this check covers the package only.
+
+\subsection{Reproducing the analysis}
+The archive includes replay summaries, timing logs, entrant records and scripts. We verified latency percentiles, calls, F1 from recorded matches and joules from board counters.
+
+\subsection{Author contributions}
+Bo Kizildag led the project and experimental design, built the pipeline, tracker, scheduler and instrumentation, and ran 37 separate development replays. Alex Sun configured the GPUs, ran all 72 reported replays and analyzed latency, energy and detection quality.
+\closecols
+\setlength{\multicolsep}{5pt}
+\cols
+\fontsize{8.5}{9.75}\selectfont
+\bibliographystyle{ieeetr}
+\bibliography{references}
+\closecols

@@ -1,90 +1,78 @@
-# blink — Predict, Then Inspect
+<h1 align="center">Predict, Then Inspect</h1>
 
-**Columbia University · COMS 6998 High-Performance Machine Learning · Fall 2026**  
-**Team 43:** Bo Kizildag (bk2838) and Alex Sun (as7515)
+<p align="center">
+  <strong>When Does Adaptive Perception Become More Expensive Than Detection?</strong>
+</p>
 
-**Dashboard Link:** https://forge.coreweave.com/wandb/as7515-columbia-university/blink
+<p align="center">
+  <strong>Bo Kizildag</strong> &nbsp; · &nbsp; <strong>Alex Sun</strong><br>
+  Columbia University &nbsp; · &nbsp; COMS 6998 High-Performance Machine Learning<br>
+  Team 43 &nbsp; · &nbsp; Fall 2026
+</p>
 
-Note: Some views are not viewable because their associated statistics are not time-indexed, e.g. the latency of a full run and other summation statistics
+<p align="center">
+  <a href="paper/blink.pdf"><strong>Paper</strong></a> &nbsp;·&nbsp;
+  <a href="paper/graphical-abstract.png">Graphical abstract</a> &nbsp;·&nbsp;
+  <a href="paper/figures">Figures</a> &nbsp;·&nbsp;
+  <a href="results">Data and analysis</a> &nbsp;·&nbsp;
+  <a href="https://forge.coreweave.com/wandb/as7515-columbia-university/blink">W&amp;B</a>
+</p>
 
-## What we're building
+**Blink** asks when a video system should detect objects again and when it should track them. On one aerial video, adaptive scheduling cut GPU forward time per input by **65.4–67.4%** across 12 paired FP32 comparisons. Running the detector on every frame still gave the lowest mean end-to-end latency in every setting.
 
-We are testing whether a lightweight scene predictor can reduce expensive GPU object-detection calls on aerial video without losing important objects or detecting them too late.
+[![Three VisDrone entrants above the detector schedules and the latency comparison for the same 120 skipped frames.](paper/figures/preview/discovery.png)](paper/figures/discovery.pdf)
 
-Each video frame follows one of two paths: **run the neural detector**, or **propagate existing object tracks**. The decision uses prediction uncertainty, visual change, and time since the last detector refresh. We compare this against full detection and simpler scheduling baselines.
+*Same frames, same decisions, different cost.* With eager FP32 inference, tracking was faster in all three batches on **40 of 120** skipped frames. Uploading 8-bit pixels and converting them on the GPU brought that count to **zero**. Compiling the backbone gave the same pattern, from 38 to zero. Yellow boxes are VisDrone annotations.
 
-This is a **systems experiment**: the main question is whether compute saved exceeds the cost of tracking and scheduling. We measure actual GPU time, CPU overhead, detection quality, new-object discovery delay, and end-to-end latency. Our main dataset is **VisDrone2019-VID**.
+## Where the time went
 
-## Verify the benchmark locally
+Blink runs Faster R-CNN on the first frame. On subsequent frames the scheduled policies estimate motion with Lucas–Kanade optical flow. **Fixed** refreshes every fourth frame. **Predictive** refreshes when the image changes, track uncertainty rises, or the gap reaches 12 frames. **Full** bypasses the tracker.
+
+[![Blink pipeline showing the CPU tracking and scheduling stages, optional detection on the GPU, and the state carried forward.](paper/figures/preview/pipeline.png)](paper/figures/pipeline.pdf)
+
+With byte uploads and a compiled backbone, Predictive had a tracking and control budget of **11.63 ms** per input to break even with Full. It spent **69.79 ms**. Motion estimation alone took 66.94 ms, more than the entire Full pipeline.
+
+| Policy | Calls / 180 | Forward (ms) | Latency (ms) | GPU board (J) | F1 (%) | Delay (frames) |
+|:--|--:|--:|--:|--:|--:|--:|
+| Full | 180 | 11.99 | **40.15** | **1.456** | 14.99 | **6.67** |
+| Fixed | 45 | **3.06** | 93.02 | 2.927 | **15.49** | 33.00 |
+| Predictive | 60 | 4.04 | 98.31 | 3.156 | 15.26 | **6.67** |
+
+Three-batch means for setting **BC** on NVIDIA L4 GPUs. Time and energy are per input, including skips. Delay covers the three confirmed entrants. All policies missed the other 21. [All 24 configurations](results/summary.csv) · [Stage timings](paper/figures/stages.pdf)
+
+**Can the scheduler estimate tracking cost before it runs?** Across 48 tracked replays, the median fitted cost was 7.38 ms per additional box in the previous frame. On the final 60 frames, the count model reduced mean absolute error by a median of 72.6% against a constant predictor. [Cost model and paired latencies](paper/figures/scaling.pdf)
+
+## Why the timing of a call matters
+
+In FP32, Predictive matched Full's first detections at frames 54, 102 and 168 with one-third of the calls. Under mixed precision, a scheduled refresh moved from frame 102 to 101. Full still detected car 91 at frame 102. Predictive first confirmed it at frame 173.
+
+[![Car 91 at entry on frame 94, the adaptive refresh on 101, and the first matches on 102 and 173.](paper/figures/preview/car91.png)](paper/figures/car91.pdf)
+
+*One extra detector call across the replay, 71 frames more delay for this car.* [Compare the schedules](paper/figures/entrant.pdf) · [Inspect all entrant records](results/entrants.csv)
+
+## Reproduce the analysis
+
+The study covers **72 offline replays of one 180-frame VisDrone2019-VID clip**. Three policies, eight detector settings and three batches give 12,960 frame records. Scores cover five vehicle classes. Energy is measured at the GPU board.
+
+Check the published comparisons from a fresh checkout with Python 3.10+ and the standard library.
 
 ```bash
-make verify
-make plan
+python3 results/verify.py
 ```
 
-From a clean checkout, this installs the CPU environment, runs the tests, and exercises all five policies on generated frames. Each run is validated and rescored. The plan prints the named clips, model, and order of the first nine development runs. Synthetic output establishes software correctness. Measured VisDrone results require a qualified GPU. The [verification guide](docs/verification.md) describes each release check and the evidence it produces.
+- [Results and measurement protocol](results/README.md) covers the CSVs, scoring rules, timing boundaries and [benchmark revision](https://github.com/GodPlaysDice/blink/tree/e5ef24c9535beb9917e119ea875f4d4170d98fb2).
+- [Paper and figures](paper/README.md) explains how to rebuild the tables, plots and Overleaf project.
+- [Software verification](docs/verification.md) and the [replay guide](docs/reproduction.md) cover `make verify`, `make plan`, live telemetry and rescoring on `main`.
 
-After qualification, `blink performance RUN_DIRECTORY` reports where each policy spends time. `blink profile-pipeline` captures the same decision loop across multiple frames. See the [GPU profiling procedure](docs/performance.md) for commands and measurement boundaries.
+## Citation
 
-## Run on Google Cloud or another Linux NVIDIA host
-
-```bash
-make setup-gpu
-make download-val
-make qualify
-.venv/bin/blink compare --config configs/reference.yaml --qualification runs/qualify
+```bibtex
+@techreport{kizildag2026blink,
+  author      = {Kizildag, Bo and Sun, Alex},
+  title       = {Predict, Then Inspect: When Does Adaptive Perception Become More Expensive Than Detection?},
+  institution = {Columbia University},
+  type        = {COMS 6998 Final Project Report},
+  year        = {2026},
+  url         = {https://github.com/GodPlaysDice/blink}
+}
 ```
-
-Use the qualification directory printed on your machine. Qualification executes the real detector for three warm-ups and 30 scored frames. The development comparison measures full detection, fixed every fourth frame, and predictive scheduling on the same 180 frames over three repetitions. The five-class pilot uses pretrained TorchVision weights. Keep the run bundle and its commit ID with every reported result.
-
-## Watch, replay, and rescore
-
-```bash
-.venv/bin/blink watch RUN_DIRECTORY
-.venv/bin/blink validate RUN_DIRECTORY
-.venv/bin/blink rescore RUN_DIRECTORY --data data/visdrone/val
-```
-
-Open the annotated video at `http://127.0.0.1:8765/`. Select **Open telemetry monitor** for a second window showing detector-call rate, p95 latency, and available GPU power as the run progresses. Both views follow the same recorded decisions. Pause on a frame and open the other view to inspect that moment. On GCP, forward port 8765 over SSH for both windows. Either view also works on completed runs.
-
-See the [reproduction guide](docs/reproduction.md) for the exact commands and the [experiment configuration](configs/reference.yaml) for the named windows and policy settings.
-
-## What is implemented
-
-| Area | Available now |
-| --- | --- |
-| Data | VisDrone VID frame/annotation parsing, validation and ground-truth overlays |
-| Detector | TorchVision pretrained models, a restricted COCO-to-VisDrone map, optional custom checkpoint loading |
-| Prediction | Optical-flow object propagation, track aging and motion fallback |
-| Scheduling | **B0:** full; **B1:** fixed interval; **B2:** frame difference; **B3:** uncertainty; **P1:** combined predictive trigger |
-| Camera motion | Optional affine-motion compensation for novelty measurement |
-| Evaluation | Pilot IoU-based precision/recall/F1, object identity discovery delay, never-detected events |
-| Profiling | Whole detector and dataset wall time, per-stage CPU/CUDA timing, GPU memory, measured board energy where supported, and profiler traces |
-| Outputs | Incremental frame records, timing CSV, pilot scores, input/weight fingerprints, GPU energy samples, completion receipts, live viewing and optional annotated videos |
-| Quality checks | CPU and browser regressions, pretrained detector inference, package installation, locked dependency checks and VisDrone archive inspection |
-
-**Not yet complete:** real-GPU/VisDrone validation; a vetted ten-class detector checkpoint; official VisDrone AP/mAP scoring; compute-matched final results; and **P2**, the profiling-justified optimization. No robotics simulator is integrated. These are research tasks, not completed findings.
-
-## Repository layout
-
-```text
-src/blink/data.py         # Video and annotation loading
-src/blink/detectors.py    # Neural and test detector adapters
-src/blink/tracking.py     # Object tracking / prediction
-src/blink/policies.py     # Dispatch decisions
-src/blink/runner.py       # Frame processing and timing
-src/blink/evaluation.py   # Pilot metrics and event delay
-src/blink/cli.py          # All blink commands
-configs/                 # Experiment configuration
-tests/                   # Correctness and integration tests
-scripts/                 # Setup and first-run commands
-docs/                    # Research protocol, model validity, performance
-data/                    # Local datasets (not committed)
-runs/                    # Experiment results (not committed)
-```
-
-Each run writes `metrics.json`, `timings.csv`, `frames.jsonl`, `manifest.json` and VisDrone-format prediction text files. Videos appear if requested. The standard scoring toolkit is still required before making **official** benchmark claims.
-
-## On Experiments
-
-The [open issues](https://github.com/GodPlaysDice/blink/issues) track outstanding real-data evidence. The [research protocol](docs/experiments.md) defines the five-class pilot, matched-compute analysis, and later profiler-guided optimization.

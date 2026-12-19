@@ -1,0 +1,30 @@
+\section{How the input path changes the value of a skip}
+\vspace{3pt}
+\fig{frontier}{fig:overview}{\textbf{Latency and GPU board energy.} Open circles mark \base{}. Diamonds mark each policy's fastest setting by mean latency. B transfers bytes. BC also compiles the backbone. Each point averages three replays.}
+\cols
+\subsection{Holding the schedule fixed}
+\pred{} makes the same 60 calls with \base{} and B. All 120 skips occur at identical frame indices with identical incoming box counts. For each skip we subtract \full{} latency on the same frame in the same batch and setting (Fig.~\ref{fig:discovery}).
+
+With FP32 uploads, skipping was faster in all three batches on 40 frames and slower in all three on 58. Results varied by batch on the other 22. With byte uploads, \full{} was faster on every skipped frame in every batch. Compiling the backbone reproduces the pattern. Skipping beat \full{} in all batches on 38 of the same 120 frames with C and on none with BC.
+
+\point{Where the ordering reverses}On 30 frames with six incoming boxes, skipping saved 12.47~ms on average with \base{} and cost 29.46~ms with B. At seven boxes, the \base{} saving fell to 5.14~ms. At eight, detection led by 2.49~ms. These means describe one clip.
+
+\point{Why it moves}Each image has 12,192,768 channel values. Uploading bytes cuts the payload by 75\%. For \full{}, CPU preprocessing falls from 34.00 to 0.98~ms and transfer from 13.85 to 3.21~ms. Conversion adds 0.64~ms on the L4. Together these stages fall from 47.85 to 4.83~ms, while CUDA forward time changes only from 17.82 to 17.56~ms.
+
+\point{Replay means}\full{} had the lowest mean latency and board energy in every batch and setting. B saves 44.78~ms per input for \full{} and 17.33~ms for \pred{}, widening the latency gap from 27.07 to 54.52~ms (Table~\ref{tab:matrix}).
+\closecols
+\fig{effects}{fig:effects}{\textbf{Effects of changing one implementation choice.} Circles show the four paired changes for each factor. Lines span their range and diamonds mark their mean. Negative values indicate savings. Table~\ref{tab:tails} reports variation across batches.}
+\cols
+\subsection{Separating transfer, precision and compilation}
+For policy $p$, let $Y_p(a,b,c)$ denote the three-batch mean of a metric. We isolate B by pairing settings that agree on A and C, then averaging the four differences.
+\begin{equation}
+ \Delta_B(p)=\tfrac14\sum_{a,c\in\{0,1\}}\big[Y_p(a,1,c)-Y_p(a,0,c)\big].
+ \label{eq:effects}
+\end{equation}
+B lowers mean and p95 latency and board energy in all 36 within-batch pairs. Mean savings for \full{}, \fixed{} and \pred{} are 44.0, 9.6 and 15.9~ms per input and 1.26, 0.27 and 0.47~J, respectively (Fig.~\ref{fig:effects}).
+
+For \full{}, A alone raises forward time from 17.82 to 21.30~ms. Adding C to B cuts end-to-end latency from 43.04 to 40.15~ms. Relative to \base{}, BC cuts latency by 54.3\% and board energy by 48.2\%. Power rises from 31.70 to 35.54~W, but active time falls from 15.94 to 7.37~s. Throughput reaches 24.42 frames/s. All 540 \full{} BC samples fit within a 66.7~ms frame period, compared with zero for \base{}. Unpaced replays exclude queueing.
+
+For \fixed{} and \pred{}, B leads BC by 0.54 and 0.75~ms on average but wins only in batch 1. BC has lower mean p95 for both. For \full{} with C alone, the three warm-up calls alone took 9.53--29.08~s per batch.
+\closecols
+\clearpage

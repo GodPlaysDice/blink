@@ -1,0 +1,133 @@
+% !TeX program = xelatex
+% Blink | Team 43. Compile main.tex with XeLaTeX and BibTeX.
+\documentclass[10pt,letterpaper]{article}
+\usepackage[letterpaper,left=.76in,right=.76in,top=.77in,bottom=.77in,headheight=20pt,headsep=10pt,footskip=23pt]{geometry}
+\usepackage{amsmath,graphicx,booktabs,xcolor,microtype,newtxtext,newtxmath}
+\usepackage{multicol,caption,fancyhdr,titlesec,tabularx}
+\usepackage{iftex}
+\ifPDFTeX
+\usepackage[scaled=.92]{helvet}
+\else
+\usepackage{fontspec}
+\setsansfont{texgyreheros-regular.otf}[Scale=.92,BoldFont=texgyreheros-bold.otf,ItalicFont=texgyreheros-italic.otf,BoldItalicFont=texgyreheros-bolditalic.otf]
+\fi
+\usepackage{hyperref}
+\definecolor{ink}{HTML}{142C40}
+\definecolor{sea}{HTML}{00766C}
+\definecolor{slate}{HTML}{435C70}
+\definecolor{hair}{HTML}{BAC9D1}
+\hypersetup{colorlinks=true,citecolor=sea,urlcolor=ink,linkcolor=sea,
+pdftitle={Predict, Then Inspect: When Does Adaptive Perception Become More Expensive Than Detection?},
+pdfauthor={Bo Kizildag and Alex Sun},pdfsubject={Columbia University, COMS 6998, Team 43, Fall 2026}}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\sffamily\small\bfseries\color{ink}Predict, Then Inspect}
+\fancyhead[R]{\sffamily\small\color{slate}When Does Adaptive Perception Become More Expensive Than Detection?}
+\fancyfoot[L]{\sffamily\footnotesize\color{slate}Columbia University\quad /\quad COMS 6998\quad /\quad High-Performance Machine Learning}
+\fancyfoot[R]{\sffamily\footnotesize\color{slate}Team 43\quad\textbar\quad Fall 2026\qquad\bfseries\thepage}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{hair}\leaders\hrule height .45pt\hfill}}
+\fancypagestyle{front}{\fancyhead[L]{\sffamily\small\bfseries\color{sea}BLINK\quad\color{slate}\normalfont\sffamily\small Video perception systems}\fancyhead[R]{\sffamily\small\color{slate}Final project report\quad /\quad Fall 2026}}
+\setlength{\columnsep}{18pt}
+\setlength{\multicolsep}{12pt}
+\setlength{\parindent}{11pt}
+\setlength{\parskip}{0pt}
+\setlength{\emergencystretch}{1.4em}
+\setlength{\abovedisplayskip}{6pt}
+\setlength{\belowdisplayskip}{6pt}
+\titleformat{\section}{\sffamily\large\bfseries\color{ink}}{\textcolor{sea}{\thesection}}{.62em}{}
+\titleformat{\subsection}{\sffamily\normalsize\bfseries\color{ink}}{\thesubsection}{.55em}{}
+\titlespacing*{\section}{0pt}{8pt plus 1pt}{4pt}
+\titlespacing*{\subsection}{0pt}{6.5pt}{2.8pt}
+\captionsetup{hypcap=false,font=small,labelfont={bf,color=ink},labelsep=period,justification=justified,singlelinecheck=false,skip=4pt}
+\newcommand{\point}[1]{\textbf{\color{ink}#1.}\enspace}
+\newcommand{\best}[1]{{\color{sea}\bfseries #1}}
+\newcommand{\fig}[3]{\par\noindent\begin{minipage}{\linewidth}\centering\includegraphics[width=\linewidth]{figures/#1.pdf}\captionof{figure}{#3}\label{#2}\end{minipage}\par}
+\newcommand{\etal}{\emph{et al.}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\full}{\textsc{Full}}
+\newcommand{\fixed}{\textsc{Fixed}}
+\newcommand{\pred}{\textsc{Predictive}}
+\newcommand{\base}{\textsc{Base}}
+\newcommand{\link}[2]{\href{#1}{\textcolor{sea}{#2}}}
+\newcommand{\cols}{\begin{multicols}{2}\raggedcolumns}
+\newcommand{\closecols}{\end{multicols}}
+\begin{document}
+\thispagestyle{front}
+\begin{center}
+{\sffamily\bfseries\fontsize{24}{26}\selectfont\color{ink}Predict, Then Inspect\par}
+\vspace{3pt}
+{\sffamily\fontsize{15}{17}\selectfont\color{ink}When Does Adaptive Perception Become More Expensive Than Detection?\par}
+\vspace{9pt}
+{\large\bfseries Bo Kizildag\qquad\qquad Alex Sun\par}
+\vspace{2pt}
+{\small Columbia University\qquad\texttt{\{bk2838,as7515\}@columbia.edu}\par}
+\end{center}
+\vspace{1pt}
+\noindent\begin{minipage}{\linewidth}
+\small\textbf{\sffamily\color{sea}Abstract.}\quad
+Moving pixel conversion from the CPU to the GPU can make a detector call cheaper than tracking the objects already in view. We isolate this effect in Blink, a video system that uses image change and track uncertainty to schedule Faster R-CNN. We evaluate three policies and eight detector settings over 72 replays of one 180-frame VisDrone clip on NVIDIA L4 GPUs. In 12 paired FP32 comparisons, adaptive scheduling reduced GPU forward time per input by 65.4--67.4\%. With 60 calls, it matched the first detection times of all three entrants that full detection confirmed in 180 calls. Both policies missed 21 others. With eager FP32 inference and FP32 uploads, skipping was faster in all three batches on 40 of 120 skipped frames. Uploading bytes and converting them on the GPU left the schedule unchanged, yet full detection was faster on all 120 frames in every batch. Mean latency favored full detection throughout. We derive a break-even condition that explains this result. Compact transfer and backbone compilation reduced the adaptive policy's tracking budget from 42.65 to 11.63~ms per input. Motion estimation alone took 66.94~ms. On the final 60 frames, predicting this cost from the prior box count cut mean absolute error by a median of 72.6\% relative to a constant predictor.
+\end{minipage}
+\par\vspace{9pt}
+\fig{discovery}{fig:discovery}{\textbf{One schedule, two different costs of skipping.} Ticks show detector calls under eager FP32 inference. Orange lines mark first matches for the three entrants shown above, with VisDrone annotations in yellow~\cite{visdrone}. The lower rows compare each adaptive skip with full detection on the same frame in each batch. Only the input representation and the location of pixel conversion change between rows.}
+\cols
+\section{Introduction}\label{sec:introduction}
+As a delivery drone descends, a tracker can follow a parked car through a change in viewpoint. A second car entering the driveway has no track to update. Amazon Prime Air's use of onboard cameras and radar to check landing sites for new obstacles motivated this distinction~\cite{primeair}.
+
+A scheduler must answer two questions. Does the scene warrant a fresh observation? If prediction suffices, will it save time? Optimizing the detector reduces the time saved by each skipped call. A schedule that conserves GPU work can therefore slow the system down.
+
+\point{The cost of reuse}Let $D$ be the mean time for a complete detector call, $r$ the fraction of frames refreshed, and $H$ the mean time per input spent tracking, deciding and associating detections. For similar decode and per-call costs across policies, the expected time saving per frame is
+\begin{equation}
+ T_{\rm full}-T_{\rm sched}\simeq (1-r)D-H.
+ \label{eq:motivation}
+\end{equation}
+At $r=1/3$, removing a millisecond from a detector call cuts the tracking budget by two-thirds of a millisecond. The tracker can lose its advantage even if its own runtime never changes.
+
+\point{A controlled comparison}We cross three scheduling policies with eight detector settings. Figure~\ref{fig:discovery} isolates one change. Moving pixel conversion to the GPU makes the detector cheaper on frames the adaptive policy skips. Its CPU tracker still processes the same number of incoming boxes on each of those frames.
+
+\point{Contributions}We isolate a reversal in the cost of skipping at fixed detector precision and fixed refresh times. We then derive a tracking budget and predict CPU motion-estimation time from the prior box count. Finally, we trace the first detection of each confirmed entrant to a specific refresh decision. One schedule makes an extra call yet confirms a car 71 frames later. This case shows what an aggregate detection score can hide.
+\closecols
+\clearpage
+\fig{pipeline}{fig:pipe}{\textbf{One frame through Blink.} All policies run the detector on frame 1. Thereafter, \full{} bypasses the tracker. Both scheduled policies predict boxes on the CPU before deciding whether to request a fresh observation. On refresh, detections update the track state. On a skip, the pipeline emits propagated boxes. The image is frame 1 of the VisDrone validation sequence used here~\cite{visdrone}.}
+\cols
+\section{Scheduling and perception}
+\subsection{Relation to prior work}
+Deep Feature Flow propagates keyframe features with learned optical flow~\cite{dff}. Later work adapts keyframes and feature updates to video content~\cite{adaptive}. Detect or Track learns when to switch between detection and tracking~\cite{dort}. ApproxDet uses object counts and sizes to predict tracking cost under resource contention~\cite{approxdet}. Streaming perception evaluates outputs as they arrive~\cite{streaming}. We compare two input paths that yield identical refresh decisions and ask which individual frames still benefit from tracking. We then trace how a change in numerical precision can shift a refresh away from the first frame where the detector recognizes a new object.
+
+\subsection{Separating detector stages}
+We chose Faster R-CNN for its explicit box refinement step. The first stage proposes regions from shared image features. The second classifies each proposal and refines its location~\cite{faster}. The original YOLO design predicts boxes and class probabilities directly in one pass~\cite{yolo}.
+
+The separation in Faster R-CNN lets us compile its shared backbone while leaving the proposal and refinement stages unchanged. Prime Air motivates the sensing problem. We use a public checkpoint for reproducibility, without assuming which model Amazon deploys or claiming an accuracy advantage over YOLO.
+
+We use TorchVision's low-resolution Faster R-CNN with a MobileNetV3-Large backbone~\cite{mobile}, feature pyramid~\cite{fpn} and COCO\_V1 weights (320 FPN)~\cite{torchvision}. We keep supported classes at confidence $\geq 0.40$.
+
+\subsection{Tracking between observations}
+For each previous box, the tracker selects up to 24 corners and estimates their displacement using pyramidal Lucas--Kanade flow~\cite{lk} with a $15\times15$ window. With at least three valid points, it translates the box by the coordinate-wise median displacement $\tilde{d}_i$. The residual for track $i$ is
+\begin{equation}
+ e_i=\operatorname{median}_{j}\|d_{ij}-\tilde{d}_i\|_2/10,
+\end{equation}
+where $d_{ij}$ is the pixel displacement of point $j$. If flow fails, the tracker uses its last velocity and adds 0.10 to the previous residual. Propagated boxes keep their previous class and score. Tracks expire once their age exceeds 24 frames or their boxes leave the image.
+
+At a refresh, same-class detections and predicted boxes are associated at an intersection-over-union (IoU) threshold of 0.15. An associated detection inherits the track identity and updates velocity. An unmatched detection starts a track. Only current detections populate the refreshed state.
+\subsection{When to request a new observation}
+All policies detect on frame 1. \full{} runs the detector on every frame. \fixed{} refreshes every fourth frame, at indices $1,5,9,\ldots,177$, for 45 calls in 180 frames. Both \fixed{} and \pred{} pay the CPU prediction cost even on frames that refresh (Fig.~\ref{fig:pipe}).
+
+Let $g_t$ be a $160\times90$ grayscale thumbnail with values in $[0,255]$, $a_i$ the age of track $i$ and $h_t$ the number of frames since detection. The image novelty and maximum track uncertainty are
+\begin{align}
+ n_t&=\frac{\lVert g_t-g_{t-1}\rVert_1}{255\cdot160\cdot90},\\
+ u_t&=\max_i\{\min(a_i/24,1)+\min(e_i,1)\}.
+\end{align}
+With no tracks, $u_t=0$. \pred{} refreshes if
+\begin{equation}
+ h_t\geq12\quad\lor\quad n_t\geq0.04\quad\lor\quad u_t\geq0.60.
+ \label{eq:rule}
+\end{equation}
+The log gives priority to the cap, then novelty, then uncertainty. A single unreliable track can force a refresh. Novelty can trigger one even when no tracks exist. The cap bounds the time between attempts but cannot guarantee recognition.
+
+An entrant on frame 2 illustrates the trade-off. \fixed{} next detects on frame 5. Novelty can trigger an immediate refresh on frame 2, but a small entrant may leave both scores below threshold well past frame 5.
+\closecols
+\clearpage
+\input{evaluation}
+\input{analysis}
+\input{mechanism}
+\input{discovery}
+\input{discussion}
+\end{document}

@@ -1,5 +1,7 @@
 # First-week engineering handoff (GitHub issues track ownership)
 
+> This is the original planning checklist. See the [final report](../paper/blink.pdf) and [results](../results/README.md) for the completed study and its scope.
+
 1. Verify Linux NVIDIA GPU, CUDA-capable torch, and dependency snapshot.
 2. Download official VID val, inspect complete image/annotation alignment and 20 overlays.
 3. Establish B0 on actual drone clips with per-frame CUDA forward and end-to-end timings.

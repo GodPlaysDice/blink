@@ -1,0 +1,27 @@
+\section{A tracking budget for adaptive perception}
+\vspace{3pt}
+\fig{stages}{fig:stages}{\textbf{End-to-end time by stage.} Detector time includes input preparation, transfer, inference and output conversion. The tracking segment includes prediction, gating and association. Bars average three batches over all inputs, including skips.}
+\cols
+\subsection{When does a schedule save time?}
+We relax the assumptions in Eq.~\eqref{eq:motivation}. For policy $p$, split mean latency $T_p=C_p+H_p+L_p$ into detector time per input $C_p$, tracking and control $H_p$, and remaining time $L_p$ including decode. For \full{}, we count control in $L_{\rm full}$ and set $H_{\rm full}=0$. Policy $p$ is faster exactly when
+\begin{equation}
+ H_p < \underbrace{C_{\rm full}-C_p+L_{\rm full}-L_p}_{H_p^{*}}.
+ \label{eq:breakeven}
+\end{equation}
+Figure~\ref{fig:stages} gives the components of this budget at two settings.
+
+With \base{}, \pred{} spends 69.72~ms against a budget of 42.65~ms. With BC, it spends 69.79~ms against 11.63~ms. Break-even requires an 83\% cut if the schedule and other costs stay fixed. CPU motion estimation alone takes 66.94~ms, more than the entire 40.15~ms \full{} pipeline. Eliminating the gate would be insufficient.
+
+For \fixed{}, the budget falls from 48.38 to 13.05~ms while costs barely change (66.02 to 65.92~ms). The required reduction rises from 27\% to 80\%.
+
+\subsection{Does the reversal extend to other settings?}
+We pool both schedules across settings and batches. With FP32 uploads, 1,464 of 3,051 skips (48.0\%) beat \full{}. With byte uploads, none of 3,054 were faster (Fig.~\ref{fig:scaling}b). Even the smallest gap favored \full{} by 4.55~ms.
+\closecols
+\fig{scaling}{fig:scaling}{\textbf{The cost of maintaining state.} (a) Median prediction time and interquartile range across 8,592 transitions, grouped by the number of prior output boxes. The slope summarizes separate fits for 48 replays. (b) Empirical cumulative distributions of paired skip latency differences. Points left of zero favor skipping.}
+\cols
+\subsection{Predicting CPU time from the previous frame}
+Blink estimates motion separately for each box. We fit CPU prediction time $P_t=\alpha+\beta N_{t-1}+\epsilon_t$ by least squares in each replay. The previous output count $N_{t-1}$ ranges from 4 to 13. Over frames 2--180, the median slope was 7.38~ms per box (range 6.87--7.64) and median $R^2$ was 0.930.
+
+\point{Chronological check}We refit on frames 2--120 and predicted frames 121--180. The count model beat a constant predictor set to the training mean in all 48 replays. Median per-replay mean absolute error fell from 11.76 to 3.36~ms. The median paired reduction was 72.6\%. Each fit and test uses a single clip.
+\closecols
+\clearpage

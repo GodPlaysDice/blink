@@ -1,5 +1,7 @@
 # Reproduce a Blink run
 
+> For the published 72 replays, see the [pinned benchmark revision and matrix commands](../results/README.md#reproduce-the-detector-matrix). The workflow below uses the comparison runner on `main`.
+
 Run these commands from the repository root. The same checkout works on either team's GCP account. The experiment configuration contains no account or VM identifiers.
 
 ## Verify the software

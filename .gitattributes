@@ -1,0 +1,3 @@
+paper/**/*.pdf binary
+paper/**/*.png binary
+results/*.csv -text whitespace=cr-at-eol linguist-generated=true

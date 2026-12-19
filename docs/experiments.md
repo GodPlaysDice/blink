@@ -1,5 +1,7 @@
 # Research contract (based on submitted proposal and HPML systems specification)
 
+> This document preserves the original plan. The [final paper](../paper/blink.pdf) and [measurement archive](../results/README.md) describe the completed L4 study. The 72 replays cover one clip and three policies. They leave the matched-budget and held-out questions open.
+
 ## Hypotheses
 
 - **H1 GPU work:** predictive dispatch reduces *measured* detector GPU milliseconds per input frame compared with full detection.

@@ -1,5 +1,7 @@
 # HPML profiling and performance controls
 
+> The [final timing analysis](../results/README.md) uses three L4 batches. See [Figure 6](../paper/figures/stages.pdf) for measured stage times and [Figure 7](../paper/figures/scaling.pdf) for the tracking cost model. This guide describes the profiling tools on `main`.
+
 ## First GPU session
 
 Use the qualified machine and the five-class reference config. The first comparison rotates full detection, fixed interval and predictive scheduling over the same 180 development frames. Run these commands from the checkout after setup, download and qualification.

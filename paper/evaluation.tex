@@ -1,0 +1,48 @@
+\section{Separating scheduling from detector execution}
+\vspace{4pt}
+\fig{upload}{fig:upload}{\textbf{Same pixels, one-quarter of the bytes.} Each filled segment represents one byte per channel of the $2688\times1512$ RGB image. B moves the cast and scaling across the device boundary. Both paths produce FP32 inputs before the model resizes the image.}
+\cols
+\subsection{Workload and platform}
+We replay frames 1--180 of \code{uav0000137\_00458\_v} from VisDrone2019-VID validation~\cite{visdrone} at batch size one. Each input follows the previous output without pacing. We use 15~Hz as a reference rate.
+
+Each Google Cloud \code{g2-standard-4} instance has four vCPUs, 16~GB host memory and one 24~GB NVIDIA L4. We use driver 580.196.07, Python 3.12.3, PyTorch 2.13.0 and TorchVision 0.28.0 (CUDA 12.6), with two PyTorch intra-op threads and four OpenCV 4.11.0 threads. Three detector calls warm up each replay before timing starts.
+
+\subsection{Factorial design}
+\base{} uses FP32 inference, FP32 transfer and eager execution. Three binary switches give eight settings. Crossing them with three policies gives 24 replays per batch. Three batches yield 72 replays and 12,960 frame measurements. We compare policies at each setting and then change one switch at a time within each policy.
+
+\point{A. Mixed precision}CUDA autocast changes precision for eligible forward operators. All settings use the same pretrained weights.
+
+\point{B. Compact transfer}The CPU converts BGR to RGB. B transfers RGB bytes before casting and scaling on the L4 (Fig.~\ref{fig:upload}). The host waits for the copy to complete.
+
+\point{C. Compilation}We apply \code{torch.compile} to the backbone and feature pyramid. Proposals, region heads and postprocessing stay in eager mode. Combined letters enable multiple switches.
+
+\subsection{Measurement boundaries}
+Host latency spans decode through output boxes. CUDA events time the forward pass within the host interval. We assign zero forward time to skips and divide by all 180 frames. Scoring and logging occur outside the frame timer. We report stage timers, without attributing costs to individual kernels.
+
+For every replay we divide the change in the NVIDIA Management Library cumulative board energy counter by 180. This includes inter-call gaps and per-frame record writing. CPU and other host energy are outside the measurement.
+\closecols
+\noindent\begin{minipage}{\linewidth}
+\captionof{table}{\textbf{Full execution matrix.} Three-batch means of latency (ms/input), GPU board energy (J/input) and F1 (\%). Bold indicates the best value within each policy at the printed precision.}\label{tab:matrix}
+\vspace{4pt}\centering
+\small\renewcommand{\arraystretch}{1.065}
+\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}rrrrrrrrr@{}}
+\toprule
+&\multicolumn{3}{c}{\textbf{Full}}&\multicolumn{3}{c}{\textbf{Fixed}}&\multicolumn{3}{c}{\textbf{Predictive}}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(l){8-10}
+Setting & Time $\downarrow$ & Energy $\downarrow$ & F1 $\uparrow$ & Time $\downarrow$ & Energy $\downarrow$ & F1 $\uparrow$ & Time $\downarrow$ & Energy $\downarrow$ & F1 $\uparrow$\\
+\midrule
+\csname @@input\endcsname matrix.tex
+\bottomrule
+\end{tabular*}
+\end{minipage}
+\cols
+\subsection{Scoring and aggregation}
+The five classes are bicycle, car, truck, bus and motorcycle. We compute a maximum-cardinality one-to-one matching within each class at IoU $\geq0.50$. An unmatched prediction is ignored if at least half of its area lies inside a single ignore region. After summing counts over frames, the replay score is
+\begin{equation}
+ F_1=\frac{2\mathrm{TP}}{2\mathrm{TP}+\mathrm{FP}+\mathrm{FN}}.
+\end{equation}
+A propagated box can contribute a true positive. Frame-level F1 therefore cannot establish when an entrant was first detected. This five-class score differs from official VisDrone AP~\cite{visdrone}. Across all settings, recall ranges from 8.44 to 8.78\%. The low-resolution COCO checkpoint limits conclusions about a model trained on aerial images.
+
+We weight the three batches equally. To compare a skip with a detector call, we match policy outputs by batch, setting and source frame. Repetition characterizes execution variability on the same 180 frames. It cannot establish generalization across scenes.
+\closecols
+\clearpage

@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "Please cite the Blink project report when using these results."
+title: "Blink — Predict, Then Inspect"
+type: software
+authors:
+  - family-names: Kizildag
+    given-names: Bo
+    affiliation: Columbia University
+  - family-names: Sun
+    given-names: Alex
+    affiliation: Columbia University
+repository-code: "https://github.com/GodPlaysDice/blink"
+preferred-citation:
+  type: report
+  title: "Predict, Then Inspect: When Does Adaptive Perception Become More Expensive Than Detection?"
+  authors:
+    - family-names: Kizildag
+      given-names: Bo
+    - family-names: Sun
+      given-names: Alex
+  institution:
+    name: Columbia University
+  year: 2026
+  url: "https://github.com/GodPlaysDice/blink/blob/main/paper/blink.pdf"

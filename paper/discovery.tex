@@ -1,0 +1,29 @@
+\section{Which detector calls mattered for discovery?}
+\vspace{4pt}
+\fig{triggers}{fig:trace}{\textbf{How Blink spent its 60 calls.} The upper strip shows the reason logged at each refresh for \pred{} in batch 1 with \base{}. The traces show the two scores computed before each decision. Dashed lines indicate thresholds. Dots mark the first fresh matches in Fig.~\ref{fig:discovery}. All 12 FP32 \pred{} replays produced the same sequence of actions and logged reasons.}
+\cols
+\subsection{When is an object first observed?}
+A propagated box can overlap a vehicle before the detector ever sees it. To measure discovery, let $s_i>1$ be the frame of an entrant's first annotation and $d_i$ the first frame in which a fresh detection matches it. We measure delay as $d_i-s_i$ in source frames. We report misses separately and compute conditional delay only for entrants matched by the end of the clip.
+
+Of 24 entrants, 15 were bicycles, five motorcycles and four cars. All 72 replays confirmed the same two cars and one motorcycle. One bicycle entered at frame 179, leaving too little time to observe a three-frame follow-up. Every setting confirmed only one of 23 eligible entrants within three frames (4.35\%). Even \full{} missed 21 of 24. The following comparison therefore concerns the timing of three successful detections.
+
+\subsection{Three triggers, three first matches}
+In FP32, \pred{} matched \full{} at frames 54, 102 and 168 with two-thirds fewer calls. Figure~\ref{fig:trace} shows how. At frame 54, uncertainty reached 0.752 while novelty remained below threshold. At frame 102 the 12-frame cap took priority, although uncertainty also exceeded 0.60. At frame 168 novelty reached 0.067 while uncertainty was only 0.446. All 29 novelty calls fell in three bursts, at frames 112--120, 143--152 and 167--176. The matrix includes no novelty-only or uncertainty-only policy. Trigger counts alone cannot establish which signals were necessary.
+
+\subsection{GPU savings and detection quality}
+We paired \pred{} and \full{} within each batch for the four FP32 forward settings (\base{}, B, C, BC). Across these 12 pairs, \pred{} reduced CUDA forward time per input by 65.36--67.38\%. F1 rose by 0.245--0.263 percentage points and recall rose by 0.176--0.184 points. Precision fell by 1.04--1.20 points. On refresh frames, counts of true positives, false positives and misses matched \full{} exactly. On the 120 \pred{} skips per BC replay, propagated boxes yielded 643 true positives and 342 false positives against 622 and 309 for \full{} on the same frames. Thus the extra true positives came with additional false positives.
+
+\fixed{} achieved the highest F1 in all eight settings but confirmed all three entrants later, at frames 57, 173 and 173. Mean delay was 33 frames versus 6.67 for \pred{} in FP32 (Table~\ref{tab:quality}). The policies spent different budgets. \pred{} used 60 calls versus 45 and, with BC, 32\% more forward time. This comparison leaves their ranking at equal cost open.
+\closecols
+\noindent\begin{minipage}{\linewidth}
+\captionof{table}{\textbf{Three policies at two common settings.} Call rate, precision, recall and F1 are percentages. CUDA is forward time in ms per input. FPS averages $180/(\text{active seconds})$ across the three offline replays. Delay averages the three confirmed entrants only, in source frames.}\label{tab:quality}
+\vspace{3pt}\centering\small
+\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\toprule
+Policy & Setting & Calls & Rate & CUDA & FPS & Precision & Recall & F1 & Delay\\
+\midrule
+\csname @@input\endcsname quality.tex
+\bottomrule
+\end{tabular*}
+\end{minipage}
+\clearpage
